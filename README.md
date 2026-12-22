@@ -32,15 +32,16 @@ GitHub 仓库名称不变，仍使用下面的仓库地址安装。插件选项�
 包名独立仅用于区分插件包，不隔离同名供应商、账号或缓存。
 
 ```sh
-magpie plugin add xiaoyaohanyue/magpie-plugin-xingchi # 从 GitHub 装
+magpie plugin add magpie-plugin-xingchi-multisite # 从 npm 安装
 magpie plugin login xingchi                        # 或 chatflowsai / omniai / apifuli / apikey-casa / qingxiang / openminds / agi / keyruo / jarvisai
 magpie provider test xingchi                       # 冒烟
 magpie quota                                       # 看额度
 ```
 
-也可以把仓库克隆下来就地加载：
+也可以从 GitHub 安装，或把仓库克隆下来就地加载：
 
 ```sh
+magpie plugin add xiaoyaohanyue/magpie-plugin-xingchi
 magpie plugin add ./magpie-plugin-xingchi
 ```
 
