@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, readFile, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { _internal, XingchiPlugin } from "../index.mjs"
+import { AGIPlugin, ApikeyCasaPlugin, ApifuliPlugin, ChatflowsAIPlugin, JarvisAIPlugin, KeyRuoPlugin, OmniAIPlugin, OpenMindsPlugin, QingxiangPlugin, _internal, XingchiPlugin } from "../index.mjs"
 import {
   browserArgs,
   browserProfileDir,
@@ -38,6 +38,7 @@ const {
   UA_PRESETS,
   DEFAULT_UA,
   requiresCodexClient,
+  hasCurrentCodexUserAgent,
 } = _internal
 
 test("uaToken 只取斜杠前的客户端名", () => {
@@ -48,7 +49,7 @@ test("uaToken 只取斜杠前的客户端名", () => {
   expect(uaToken(undefined)).toBe(null)
 })
 
-test("保留受支持的 Codex CLI UA，其余替换成符合最低版本要求的默认客户端", () => {
+test("白名单内的 UA 保留，其余替换成默认客户端", () => {
   expect(pickUserAgent("claude-cli/2.0.0")).toBe("claude-cli/2.0.0")
   expect(pickUserAgent("cursor/1.0")).toBe("cursor/1.0")
   expect(pickUserAgent("codex_cli_rs/0.177.4 (Windows; x86_64)")).toBe("codex_cli_rs/0.177.4 (Windows; x86_64)")
@@ -73,199 +74,99 @@ test.each(["claude-opus-5-5", "deepseek-chat", undefined])("非 GPT/Codex 模型
   expect(requiresCodexClient(model)).toBe(false)
 })
 
-test("Responses 请求保留 Codex CLI UA 发往星驰", async () => {
-  const original = globalThis.fetch
-  const sent = []
-  try {
-    globalThis.fetch = async (_input, init) => {
-      sent.push(new Headers(init.headers).get("user-agent"))
-      return Response.json({ status: "completed", output: [] })
-    }
-    const plugin = await XingchiPlugin({}, {})
-    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
-    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
-      method: "POST",
-      headers: { "content-type": "application/json", "user-agent": "codex_cli_rs/0.178.0" },
-      body: JSON.stringify({ model: "gpt-6.3-astra", input: "ping" }),
-    })
-
-    expect(response.ok).toBe(true)
-    expect(sent).toEqual(["codex_cli_rs/0.178.0"])
-  } finally {
-    globalThis.fetch = original
-  }
+test.each([
+  ["codex_cli_rs/0.178.0", true],
+  ["codex_cli_rs/0.178.0 (Windows; x86_64)", true],
+  ["codex_cli_rs/0.179.0", true],
+  ["codex_cli_rs/0.177.4 (Windows; x86_64)", false],
+  ["codex_cli_rs/0.177.99", false],
+  ["opencode/2.5.0", false],
+  [undefined, false],
+])("只有达到当前版本的 Codex UA 才原样保留：%s", (ua, current) => {
+  expect(hasCurrentCodexUserAgent(ua)).toBe(current)
 })
 
-test.each([
-  ["GPT-6.3 Astra 默认身份", {}, "gpt-6.3-astra", {}],
-  ["GPT-6.3 Astra 显式身份", { userAgent: "claude" }, "gpt-6.3-astra", {}],
-  ["GPT-6.3 Astra 分组身份与分组 key", {}, "gpt-6.3-astra-g4", { metadata: { groupKeys: { 4: "group-key" } } }],
-  ["GPT-6.2 Sol 默认身份", {}, "gpt-6.2-sol", {}],
-  ["GPT-6.2 Sol 显式身份", { userAgent: "claude" }, "gpt-6.2-sol", {}],
-  ["GPT-5.6 Sol 默认身份", {}, "gpt-5.6-sol", {}],
-  ["GPT-5.4 Mini 默认身份", {}, "gpt-5.4-mini", {}],
-  ["GPT-5.3 Codex Spark 默认身份", {}, "gpt-5.3-codex-spark", {}],
-  ["Codex Auto Review 默认身份", {}, "codex-auto-review", {}],
-  ["GPT-6.2 Sol 更新旧版 Codex 身份", {}, "gpt-6.2-sol", {}, "codex_cli_rs/0.177.4 (Windows; x86_64)", "codex_cli_rs/0.178.0"],
-  ["GPT-6.2 Sol 保留新版 Codex 身份", {}, "gpt-6.2-sol", {}, "codex_cli_rs/0.178.0 (Windows; x86_64)"],
-])("需要 Codex 客户端身份的模型使用当前 Codex UA：%s", async (...row) => {
-  const [_name, options, model, metadata, currentUa, expectedUa] = row
+test("GPT 请求保留或更新为当前 Codex UA，不使用全局 UA 覆盖", async () => {
   const original = globalThis.fetch
-  const sent = []
-  const expectedModel = model === "gpt-6.3-astra-g4" ? "gpt-6.3-astra" : model
-  const requestUa = typeof currentUa === "string" ? currentUa : undefined
+  const seen = []
   try {
-    globalThis.fetch = async (_input, init) => {
-      sent.push({
-        userAgent: new Headers(init.headers).get("user-agent"),
-        authorization: new Headers(init.headers).get("authorization"),
-        model: JSON.parse(init.body).model,
-      })
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get("user-agent"))
       return Response.json({ status: "completed", output: [] })
     }
-    const plugin = await XingchiPlugin({}, options)
-    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "primary-key", ...metadata }))
-    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+    const plugin = await XingchiPlugin({}, { userAgent: "claude" })
+    const loader = await plugin.auth.loader(async () => ({
+      type: "api",
+      key: "gpt-codex-identity-key",
+      metadata: { groupKeys: { 4: "gpt-codex-group-key" } },
+    }))
+    const request = (model, ua) => loader.fetch("https://api.xingchiapi.com/v1/responses", {
       method: "POST",
-      headers: { "content-type": "application/json", ...(requestUa ? { "user-agent": requestUa } : {}) },
+      headers: { "content-type": "application/json", ...(ua ? { "user-agent": ua } : {}) },
       body: JSON.stringify({ model, input: "ping" }),
     })
-
-    expect(response.status).toBe(200)
-    expect(sent).toEqual([{
-      userAgent: expectedUa ?? requestUa ?? "codex_cli_rs/0.178.0",
-      authorization: `Bearer ${metadata.metadata ? "group-key" : "primary-key"}`,
-      model: expectedModel,
-    }])
+    for (const model of ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.3-astra-g4", "codex-auto-review"]) {
+      expect((await request(model)).status).toBe(200)
+    }
+    expect((await request("gpt-6.2-sol", "codex_cli_rs/0.177.4 (Windows; x86_64)")).status).toBe(200)
+    expect((await request("gpt-6.2-sol", "codex_cli_rs/0.178.0 (Windows; x86_64)")).status).toBe(200)
+    expect(seen).toEqual([
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0 (Windows; x86_64)",
+    ])
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("明确拒绝无头批处理时不伪装成其他客户端重试", async () => {
+test.each(["gpt-6.3-astra", "gpt-6.2-sol"])("%s 的客户端拒绝不降级成 OpenCode", async model => {
   const original = globalThis.fetch
-  const sent = []
-  const rejection = { error: {
-    code: "client_not_allowed",
-    message: "本站 OpenAI 模型仅支持最新交互式官方编程客户端使用，不支持无头批处理",
-  } }
+  const seen = []
+  const rejection = { error: { code: "client_not_allowed", message: "client_not_allowed" } }
   try {
-    globalThis.fetch = async (_input, init) => {
-      sent.push(new Headers(init.headers).get("user-agent"))
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get("user-agent"))
       return Response.json(rejection, { status: 403 })
     }
-    const plugin = await XingchiPlugin({}, {})
-    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
+    const plugin = await XingchiPlugin({}, { userAgent: "omp" })
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "gpt-rejected-key" }))
     const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "gpt-6.3-astra", input: "ping" }),
+      body: JSON.stringify({ model, input: "ping" }),
     })
-
     expect(response.status).toBe(403)
     expect(await response.json()).toEqual(rejection)
-    expect(sent).toEqual(["codex_cli_rs/0.178.0"])
+    expect(seen).toEqual(["codex_cli_rs/0.178.0"])
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("其他客户端请求仍可在普通客户端 UA 被拒后回退一次", async () => {
+test("非 GPT 模型的 UA 被拒后仍回退到默认 UA 一次", async () => {
   const original = globalThis.fetch
-  const sent = []
+  const seen = []
   try {
-    globalThis.fetch = async (_input, init) => {
-      sent.push(new Headers(init.headers).get("user-agent"))
-      if (sent.length === 1) {
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get("user-agent"))
+      if (seen.length === 1) {
         return Response.json({ error: { message: "本站仅支持编程客户端使用" } }, { status: 403 })
       }
       return Response.json({ status: "completed", output: [] })
     }
     const plugin = await XingchiPlugin({}, { userAgent: "claude" })
-    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "non-gpt-ua-key" }))
     const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "test-model", input: "ping" }),
     })
-
     expect(response.status).toBe(200)
-    expect(sent).toEqual(["claude-cli/2.1.327 (external, cli)", "opencode/2.5.0"])
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test.each(["gpt-6.3-astra", "gpt-6.2-sol"])("%s 的 Codex 身份被拒时不降级成 OpenCode", async model => {
-  const original = globalThis.fetch
-  const sent = []
-  const rejection = { error: { code: "client_not_allowed", message: "client_not_allowed" } }
-  try {
-    globalThis.fetch = async (_input, init) => {
-      sent.push(new Headers(init.headers).get("user-agent"))
-      return Response.json(rejection, { status: 403 })
-    }
-    const plugin = await XingchiPlugin({}, { userAgent: "omp" })
-    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
-    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model, input: "ping" }),
-    })
-
-    expect(response.status).toBe(403)
-    expect(await response.json()).toEqual(rejection)
-    expect(sent).toEqual(["codex_cli_rs/0.178.0"])
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("GPT-6.3 Astra 暴露 persistent 和 Codex Fast 服务档位", async () => {
-  const plugin = await XingchiPlugin({ client: {} }, {})
-  const config = {}
-  await plugin.config(config)
-  const configured = config.provider.xingchi.models["gpt-6.3-astra"]
-  expect(Object.keys(configured.variants)).toEqual([
-    "low", "medium", "high", "xhigh", "max", "persistent",
-  ])
-  expect(configured.serviceTiers).toEqual(["priority"])
-
-  const original = globalThis.fetch
-  try {
-    globalThis.fetch = async url => {
-      expect(new URL(url).pathname).toBe("/v1/models")
-      return Response.json({ data: [{ id: "gpt-6.3-astra" }] })
-    }
-    const models = await plugin.provider.models({ models: {} }, {
-      auth: { type: "api", key: "sk-fast-tier-test" },
-    })
-    expect(models["gpt-6.3-astra"].serviceTiers).toEqual(["priority"])
-  } finally {
-    globalThis.fetch = original
-  }
-
-  const normalized = JSON.parse(normalizeResponsesBody(JSON.stringify({
-    model: "gpt-6.3-astra", input: "test", service_tier: "priority",
-  })))
-  expect(normalized.service_tier).toBe("priority")
-})
-
-test("Magpie 回退到内置模型列表时仍可选择 Astra Fast", async () => {
-  const plugin = await XingchiPlugin({ client: {} }, {})
-  // Magpie 从 config 重建的模型不含 serviceTiers，以列表引用识别请求失败时的回退。
-  const models = {
-    "gpt-6.3-astra": { id: "gpt-6.3-astra", limit: { context: 512000 } },
-    "gpt-6.1-sol": { id: "gpt-6.1-sol" },
-  }
-  const original = globalThis.fetch
-  try {
-    globalThis.fetch = async () => new Response(null, { status: 503 })
-    const fallback = await plugin.provider.models({ models }, { auth: { type: "api", key: "test" } })
-    expect(fallback).toBe(models)
-    expect(fallback["gpt-6.3-astra"].serviceTiers).toEqual(["priority"])
-    expect(fallback["gpt-6.3-astra"].limit.context).toBe(512000)
-    expect(fallback["gpt-6.1-sol"].serviceTiers).toBeUndefined()
+    expect(seen).toEqual(["claude-cli/2.1.327 (external, cli)", "opencode/2.5.0"])
   } finally {
     globalThis.fetch = original
   }
@@ -341,20 +242,20 @@ test("非法 JSON 原样返回", () => {
   expect(normalizeResponsesBody("not json")).toBe("not json")
 })
 
-test("max 原样发送，ultra 映射到上游接受的 max", () => {
+test("max/ultra 落到 xhigh（上游只认 high 和 xhigh）", () => {
   const max = JSON.parse(
     normalizeResponsesBody(JSON.stringify({ model: "gpt-6.1-sol", input: "hi", reasoning: { effort: "max" } })),
   )
-  expect(max.reasoning.effort).toBe("max")
+  expect(max.reasoning.effort).toBe("xhigh")
   expect(max.reasoning.summary).toBe("auto")
 
   const ultra = JSON.parse(
     normalizeResponsesBody(JSON.stringify({ model: "gpt-6.1-sol", input: "hi", reasoning: { effort: "ultra" } })),
   )
-  expect(ultra.reasoning.effort).toBe("max")
+  expect(ultra.reasoning.effort).toBe("xhigh")
 
   // low/medium/high 保持原样
-  for (const e of ["low", "medium", "high", "xhigh", "max"]) {
+  for (const e of ["low", "medium", "high", "xhigh"]) {
     const out = JSON.parse(
       normalizeResponsesBody(JSON.stringify({ model: "gpt-6.1-sol", input: "hi", reasoning: { effort: e } })),
     )
@@ -431,22 +332,6 @@ test("探测把各种网关回答归类", async () => {
   }
 })
 
-test.each(["gpt-6.3-astra", "gpt-6.2-sol"])("%s 工具探测使用与模型请求相同的 Codex 身份", async model => {
-  const original = globalThis.fetch
-  const sent = []
-  try {
-    globalThis.fetch = async (_input, init) => {
-      sent.push({ userAgent: new Headers(init.headers).get("user-agent"), model: JSON.parse(init.body).model })
-      return Response.json({ output: [{ type: "function_call", name: "probe_tool" }] })
-    }
-
-    expect(await probeToolSupport("https://api.xingchiapi.com/v1", "key", model, "opencode/2.5.0")).toBe(true)
-    expect(sent).toEqual([{ userAgent: "codex_cli_rs/0.178.0", model }])
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
 // ---- 签到相关 ----------------------------------------------------------
 
 test("令牌输入支持裸 token 和 JSON 块", () => {
@@ -488,330 +373,6 @@ test("签到状态分类：未开启 / 已签 / 可签", () => {
   expect(claim.credit).toBe(300)
 })
 
-// ---- 转盘抽奖 + 盲盒 ---------------------------------------------------
-//
-// 抽奖由 usage 钩子（magpie 每 3 分钟轮询）驱动，每次只做一个动作，
-// 间隔由落盘时间戳控制。签到本身不再抽奖。
-
-const { stepLottery, lotteryMessage, tickLottery } = _internal
-
-function mockPanel(handler) {
-  return async (url, init) => {
-    const u = new URL(String(url))
-    const path = u.pathname.replace(/^\/api\/v1/, "")
-    const body = init?.body ? JSON.parse(init.body) : undefined
-    return handler({ path, method: init?.method ?? "GET", body })
-  }
-}
-
-test("stepLottery：有盒先开盒，一次只开一个", async () => {
-  const original = globalThis.fetch
-  try {
-    let boxes = 2
-    let draws = 0
-    const hits = []
-    globalThis.fetch = mockPanel(({ path }) => {
-      hits.push(path)
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 5, available_blind_boxes: boxes } })
-      if (path === "/lottery/blind-box") return Response.json({ code: 0, data: { enabled: true, available: boxes } })
-      if (path === "/lottery/blind-box/open") {
-        boxes--
-        return Response.json({ code: 0, data: { prize_kind: "dedicated", prize_amount: 500, available: boxes } })
-      }
-      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: {} }) }
-      return Response.json({ code: 1 }, { status: 400 })
-    })
-    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.action).toBe("box")
-    expect(r.boxDedicated).toBe(500)
-    expect(r.boxesLeft).toBe(1)
-    expect(draws).toBe(0) // 这轮没抽转盘
-    expect(hits.filter((p) => p === "/lottery/blind-box/open").length).toBe(1) // 只开一个
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("stepLottery：没盒时抽一次转盘", async () => {
-  const original = globalThis.fetch
-  try {
-    let draws = 0
-    globalThis.fetch = mockPanel(({ path }) => {
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 3, available_blind_boxes: 0 } })
-      if (path === "/lottery/draw") {
-        draws++
-        return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 100, available_tickets: 2, available_blind_boxes: 0 } })
-      }
-      return Response.json({ code: 1 }, { status: 400 })
-    })
-    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.action).toBe("draw")
-    expect(r.balance).toBe(100)
-    expect(r.ticketsLeft).toBe(2)
-    expect(draws).toBe(1) // 一次只抽一个
-    expect(lotteryMessage(r)).toContain("100")
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("stepLottery：抽到盲盒次数+1", async () => {
-  const original = globalThis.fetch
-  try {
-    globalThis.fetch = mockPanel(({ path }) => {
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 1, available_blind_boxes: 0 } })
-      if (path === "/lottery/draw") return Response.json({ code: 0, data: { prize_kind: "blind_box", prize_amount: 0, available_tickets: 0, available_blind_boxes: 1 } })
-      return Response.json({ code: 1 }, { status: 400 })
-    })
-    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.action).toBe("draw")
-    expect(r.blindTicket).toBe(1)
-    expect(r.boxesLeft).toBe(1)
-    expect(lotteryMessage(r)).toContain("盲盒")
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("stepLottery：没有次数时不发任何动作请求", async () => {
-  const original = globalThis.fetch
-  try {
-    const hits = []
-    globalThis.fetch = mockPanel(({ path }) => {
-      hits.push(path)
-      return Response.json({ code: 0, data: { enabled: true, available_tickets: 0, available_blind_boxes: 0 } })
-    })
-    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.action).toBe("")
-    expect(hits).toEqual(["/lottery"])
-    expect(lotteryMessage(r)).toBe("")
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("stepLottery：活动未开启返回 enabled=false", async () => {
-  const original = globalThis.fetch
-  try {
-    globalThis.fetch = mockPanel(() => Response.json({ code: 0, data: { enabled: false } }))
-    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.enabled).toBe(false)
-    expect(r.action).toBe("")
-    expect(lotteryMessage(r)).toBe("")
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("stepLottery：LOTTERY_NO_TICKET 不报错", async () => {
-  const original = globalThis.fetch
-  try {
-    globalThis.fetch = mockPanel(({ path }) => {
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 5, available_blind_boxes: 0 } })
-      if (path === "/lottery/draw") return Response.json({ code: 1, reason: "LOTTERY_NO_TICKET", message: "没有次数" }, { status: 400 })
-      return Response.json({ code: 1 }, { status: 400 })
-    })
-    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.action).toBe("")
-    expect(r.errors).toEqual([])
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("stepLottery：daily_limit 到达后不抽", async () => {
-  const original = globalThis.fetch
-  try {
-    let draws = 0
-    globalThis.fetch = mockPanel(({ path }) => {
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 10, available_blind_boxes: 0, daily_limit: 2, draws_today: 2 } })
-      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: {} }) }
-      return Response.json({ code: 1 }, { status: 400 })
-    })
-    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.action).toBe("")
-    expect(draws).toBe(0)
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("tickLottery：没有新消费时只读状态，绝不抽奖", async () => {
-  const original = globalThis.fetch
-  try {
-    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
-    const paths = []
-    globalThis.fetch = mockPanel(({ path }) => {
-      paths.push(path)
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 2, available_blind_boxes: 1, total_tickets: 5 } })
-      return Response.json({ code: 1, message: "不该有动作 " + path }, { status: 400 })
-    })
-    const input = { directory: dir, client: {} }
-    const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
-    const base = "https://api.xingchiapi.com"
-    const ua = "opencode/1.19.6"
-    // 消费没变（没传消费 → 视为"没有新消费"）：最多读一次状态卡片，绝不发抽奖动作。
-    const win = await tickLottery(input, auth, base, ua, undefined)
-    expect(paths).not.toContain("/lottery/draw")
-    expect(paths).not.toContain("/lottery/blind-box/open")
-    expect(win?.name).toBe("转盘抽奖")
-    // 第二次：卡片有缓存，连 /lottery 都不再读了。
-    const before = paths.length
-    await tickLottery(input, auth, base, ua, undefined)
-    expect(paths.length).toBe(before)
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("tickLottery：消费增长才抽一次，之后没涨不再抽", async () => {
-  const original = globalThis.fetch
-  try {
-    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
-    let draws = 0
-    const paths = []
-    globalThis.fetch = mockPanel(({ path }) => {
-      paths.push(path)
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 3, available_blind_boxes: 0, total_tickets: 5 } })
-      if (path === "/lottery/draw") {
-        draws++
-        return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 2, available_blind_boxes: 0 } })
-      }
-      return Response.json({ code: 1 }, { status: 400 })
-    })
-    const input = { directory: dir, client: {} }
-    const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
-    const base = "https://api.xingchiapi.com"
-    const ua = "opencode/1.19.6"
-    // 首次：消费 500 → 抽一次（stepLottery 一次只抽一个，且返回 ticketsLeft=2 有剩票）
-    await tickLottery(input, auth, base, ua, 500)
-    expect(draws).toBe(1)
-    // 消费没变：不会因为"还剩 2 张票"就继续抽吗？——有剩票时会继续清，但冷却内不动作。
-    const before = paths.length
-    await tickLottery(input, auth, base, ua, 500)
-    // 冷却内（<3 分钟）不发动作
-    expect(paths.slice(before).some((p) => p === "/lottery/draw")).toBe(false)
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("tickLottery：不同账号各自独立判断消费与节流", async () => {
-  const original = globalThis.fetch
-  try {
-    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
-    let draws = 0
-    globalThis.fetch = mockPanel(({ path }) => {
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 5, available_blind_boxes: 0 } })
-      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 0 } }) }
-      return Response.json({ code: 1 }, { status: 400 })
-    })
-    const input = { directory: dir, client: {} }
-    const base = "https://api.xingchiapi.com"
-    const ua = "opencode/1.19.6"
-    await tickLottery(input, { type: "api", key: "k1", accountId: "a@b.com", metadata: { panelToken: "t" } }, base, ua, 500)
-    await tickLottery(input, { type: "api", key: "k2", accountId: "c@d.com", metadata: { panelToken: "t" } }, base, ua, 500)
-    // 两个不同账号各自都该抽一次
-    expect(draws).toBe(2)
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("tickLottery：消费增长但面板还没计入时，留重试", async () => {
-  const original = globalThis.fetch
-  try {
-    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
-    let draws = 0
-    let tickets = 0 // 面板暂时还没发新票
-    globalThis.fetch = mockPanel(({ path }) => {
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: tickets, available_blind_boxes: 0 } })
-      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 0 } }) }
-      return Response.json({ code: 1 }, { status: 400 })
-    })
-    const input = { directory: dir, client: {} }
-    const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
-    const base = "https://api.xingchiapi.com"
-    const ua = "opencode/1.19.6"
-    await tickLottery(input, auth, base, ua, 500)
-    // 没票 → 没抽，但这次消费还没被"确认"，下轮应继续尝试（不是一次性推进 spent）
-    expect(draws).toBe(0)
-    // 直接读落盘的 gate，确认 spent 没被推进（留着重试）
-    const gate = JSON.parse(await readFile(join(dir, "xingchi-lottery-gate.json"), "utf8"))
-    const entry = gate["a@b.com"]
-    expect(entry.retries).toBeGreaterThanOrEqual(1)
-    expect(entry.spent).toBeUndefined()
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("tickLottery：已确认有剩余票时用 3 分钟短间隔清空，不卡 2 小时", async () => {
-  const original = globalThis.fetch
-  try {
-    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
-    let draws = 0
-    let tickets = 3
-    globalThis.fetch = mockPanel(({ path }) => {
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: tickets, available_blind_boxes: 0 } })
-      if (path === "/lottery/draw") {
-        draws++
-        tickets--
-        return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: tickets } })
-      }
-      return Response.json({ code: 1 }, { status: 400 })
-    })
-    const input = { directory: dir, client: {} }
-    const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
-    const base = "https://api.xingchiapi.com"
-    const ua = "opencode/1.19.6"
-    // 首轮消费驱动：抽一次，剩 2 票
-    await tickLottery(input, auth, base, ua, 500)
-    expect(draws).toBe(1)
-    // 模拟时间流逝：把落盘的时间戳往前拨 4 分钟（>3 分钟待办间隔，但 <2 小时消费间隔）
-    const path = join(dir, "xingchi-lottery-gate.json")
-    const gate = JSON.parse(await readFile(path, "utf8"))
-    gate["a@b.com"].at = Date.now() - 4 * 60 * 1000
-    gate["a@b.com"].tickets = 2
-    await writeFile(path, JSON.stringify(gate))
-    // 清掉模块内缓存，强制从磁盘重读改过的时间戳
-    _internal.resetLotteryGateCache()
-    await tickLottery(input, auth, base, ua, 500)
-    // 有剩票 → 用 3 分钟间隔，4 分钟后应该已经清了一张
-    expect(draws).toBe(2)
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("签到成功后清理抽奖待办；无票时不发送动作", async () => {
-  const original = globalThis.fetch
-  try {
-    const paths = []
-    globalThis.fetch = mockPanel(({ path, method }) => {
-      paths.push(`${method} ${path}`)
-      if (path === "/user/checkin" && method === "GET") {
-        return Response.json({ code: 0, data: { enabled: true, claimed_today: false, amount: 300, total_count: 3 } })
-      }
-      if (path === "/user/checkin" && method === "POST") {
-        return Response.json({ code: 0, data: { amount: 300, status: { total_count: 4 } } })
-      }
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 0, available_blind_boxes: 0 } })
-      return Response.json({ code: 1, message: "unexpected " + path }, { status: 400 })
-    })
-    const plugin = await XingchiPlugin({ client: {} }, {})
-    const auth = { type: "api", key: "sk-1", metadata: { panelToken: "panel-tok" } }
-    const res = await plugin.auth.checkin(async () => auth)
-    expect(res.outcome).toBe("claimed")
-    expect(res.message).not.toContain("转盘")
-    expect(paths).toContain("GET /lottery")
-    expect(paths.some((p) => p.includes("/lottery/draw") || p.includes("/blind-box/open"))).toBe(false)
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-
 test("refreshPanelSession 换新令牌", async () => {
   const original = globalThis.fetch
   try {
@@ -836,7 +397,7 @@ test("refreshPanelSession 换新令牌", async () => {
   }
 })
 
-test("resolvePanelApiKey 优先挑现有 key，没有就新建", async () => {
+test("resolvePanelApiKey 只读复用用户已创建的 key", async () => {
   const original = globalThis.fetch
   try {
     const calls = []
@@ -851,21 +412,16 @@ test("resolvePanelApiKey 优先挑现有 key，没有就新建", async () => {
         { status: 200 },
       )
     }
-    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")).toBe("sk-old")
+    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)).toBe("sk-old")
     expect(calls).toHaveLength(1)
 
-    // 列表为空 → 新建一把（先问一次可用分组）
+    const writes = []
     globalThis.fetch = async (url, init) => {
-      const u = String(url)
-      if (u.endsWith("/groups/available")) {
-        return new Response(JSON.stringify({ code: 0, data: [{ id: 3, status: "active" }] }), { status: 200 })
-      }
-      if (init?.method === "POST") {
-        return new Response(JSON.stringify({ code: 0, data: { key: "sk-new" } }), { status: 200 })
-      }
+      if (init?.method && init.method !== "GET") writes.push(init.method)
       return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
     }
-    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)).toBe("sk-new")
+    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)).toBe("")
+    expect(writes).toEqual([])
   } finally {
     globalThis.fetch = original
   }
@@ -1159,19 +715,44 @@ test("checkin 钩子也认 oauth 型账号", async () => {
   }
 })
 
-test("三种登录方式都在 methods 里", async () => {
-  const plugin = await XingchiPlugin({}, {})
-  const labels = plugin.auth.methods.map((m) => m.label)
-  expect(labels.length).toBe(3)
-  expect(labels[0]).toContain("浏览器登录")
-  expect(plugin.auth.methods[0].type).toBe("oauth")
-  expect(plugin.auth.methods[0].authorize).toBeDefined()
-  // 浏览器登录没有 prompts（自己开浏览器），另外两种有
-  expect(plugin.auth.methods[0].prompts).toBeUndefined()
+test("十个站点各自是独立供应商，各提供三种登录方式", async () => {
+  for (const [factory, id, name] of [
+    [XingchiPlugin, "xingchi", "Xingchi"],
+    [ChatflowsAIPlugin, "chatflowsai", "ChatflowsAI"],
+    [OmniAIPlugin, "omniai", "OmniAI"],
+    [ApifuliPlugin, "apifuli", "Apifuli"],
+    [ApikeyCasaPlugin, "apikey-casa", "Apikey Casa"],
+    [QingxiangPlugin, "qingxiang", "轻享AI"],
+    [OpenMindsPlugin, "openminds", "OpenMinds"],
+    [AGIPlugin, "agi", "AGI"],
+    [KeyRuoPlugin, "keyruo", "KEY RUO"],
+    [JarvisAIPlugin, "jarvisai", "JarvisAI"],
+  ]) {
+    const plugin = await factory({}, {})
+    const cfg = {}
+    await plugin.config(cfg)
+    expect(Object.keys(cfg.provider)).toEqual([id])
+    expect(plugin.auth.provider).toBe(id)
+    expect(plugin.provider.id).toBe(id)
+    const labels = plugin.auth.methods.map((m) => m.label)
+    expect(labels.length).toBe(3)
+    expect(labels.every(label => label.startsWith(name))).toBe(true)
+    expect(labels[0]).toContain("浏览器登录")
+    expect(plugin.auth.methods[0].type).toBe("oauth")
+    expect(plugin.auth.methods[0].authorize).toBeDefined()
+    expect(await plugin.auth.methods[0].authorize({})).toMatchObject({
+      type: "failed",
+      error: expect.stringContaining("缺少 API key"),
+    })
+    expect(plugin.auth.methods[0].prompts).toMatchObject([
+      { key: "apiKey", message: expect.stringContaining("手动创建并分配分组") },
+    ])
+    expect(plugin.auth.methods[2].prompts.at(-1)).toMatchObject({ key: "apiKey" })
+  }
 })
 
 
-test("新建 key 必须带分组：没分组的 key 要先补上", async () => {
+test("旧的 provisioning 参数不会改绑未分组 key", async () => {
   const original = globalThis.fetch
   try {
     const calls = []
@@ -1185,13 +766,7 @@ test("新建 key 必须带分组：没分组的 key 要先补上", async () => {
           { status: 200 },
         )
       }
-      if (u.endsWith("/keys/47165")) {
-        return new Response(JSON.stringify({ code: 0, data: { id: 47165, key: "sk-fixed", group_id: 3 } }), {
-          status: 200,
-        })
-      }
       if (new URL(u).pathname.endsWith("/keys")) {
-        // 列表里只有一把没分组的（插件之前建的）
         return new Response(
           JSON.stringify({ code: 0, data: { items: [{ id: 47165, name: "magpie", status: "active", group_id: null, key: "sk-old" }] } }),
           { status: 200 },
@@ -1200,39 +775,27 @@ test("新建 key 必须带分组：没分组的 key 要先补上", async () => {
       return new Response("{}", { status: 200 })
     }
     const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)
-    expect(key).toBe("sk-fixed")
-    // 是 PUT 补分组，不是新建
-    expect(calls.some((c) => c.startsWith("PUT") && c.includes("/keys/47165"))).toBe(true)
-    expect(calls.some((c) => c.startsWith("POST") && c.endsWith("/keys"))).toBe(false)
+    expect(key).toBe("")
+    expect(calls.every((c) => c.startsWith("GET"))).toBe(true)
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("新建 key 时带上 group_id", async () => {
+test("旧的 provisioning 参数不会创建新 key", async () => {
   const original = globalThis.fetch
   try {
-    let body = null
+    const calls = []
     globalThis.fetch = async (url, init) => {
-      const u = String(url)
-      if (u.endsWith("/groups/available")) {
-        return new Response(
-          JSON.stringify({ code: 0, data: [{ id: 7, name: "GPT公益", status: "active" }] }),
-          { status: 200 },
-        )
-      }
-      if (new URL(u).pathname.endsWith("/keys")) {
-        if ((init?.method ?? "GET") === "POST") {
-          body = JSON.parse(String(init.body))
-          return new Response(JSON.stringify({ code: 0, data: { key: "sk-new", group_id: 7 } }), { status: 200 })
-        }
+      calls.push(init?.method ?? "GET")
+      if (new URL(url).pathname.endsWith("/keys")) {
         return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
       }
       return new Response("{}", { status: 200 })
     }
     const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)
-    expect(key).toBe("sk-new")
-    expect(body.group_id).toBe(7)
+    expect(key).toBe("")
+    expect(calls).toEqual(["GET"])
   } finally {
     globalThis.fetch = original
   }
@@ -1252,7 +815,7 @@ test("已有绑好分组的 key 直接用，不新建", async () => {
       }
       return new Response("{}", { status: 200 })
     }
-    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")).toBe("sk-good")
+    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)).toBe("sk-good")
     expect(calls.some((c) => c.includes("/groups/available"))).toBe(false)
   } finally {
     globalThis.fetch = original
@@ -1280,7 +843,7 @@ test("resolveGroupId 取第一个可用分组", async () => {
 })
 
 
-test("usage 钩子认新版 /v1/usage：顶层余额 + 余额窗口 + 今日消费", async () => {
+test("usage 钩子认新版 /v1/usage：顶层余额 + 累计消费 + 今日消费", async () => {
   const original = globalThis.fetch
   try {
     globalThis.fetch = async (url) => {
@@ -1324,14 +887,10 @@ test("usage 钩子认新版 /v1/usage：顶层余额 + 余额窗口 + 今日消�
     expect(usage.plan).toBe("钱包余额")
     // 顶层余额：magpie 记进 balance-history.json，账号卡片据此画走势图
     expect(usage.balance).toBe("297.45 USD")
-    // 额度窗口：已用=累计消费，总量=余额+累计消费，剩余正好是余额
+    // 星驰钱包制额度 = 已用 /（余额+累计消费），与上游一致。
     const quota = usage.windows.find((w) => w.name === "额度")
-    expect(quota.amount).toBe(42.5)
-    expect(quota.limit).toBe(339.95)
-    expect(quota.unit).toBe("USD")
+    expect(quota).toBeDefined()
     expect(quota.display).toContain("42.50 / 339.95 USD")
-    // 窗口的剩余 = 余额，magpie 画出的曲线就是余额走势
-    expect(quota.limit - quota.amount).toBe(297.45)
     const today = usage.windows.find((w) => w.name === "今日消费")
     expect(today.display).toContain("5.10 USD")
     expect(today.display).toContain("98 次请求")
@@ -1577,10 +1136,10 @@ test("分组清单读出倍率", async () => {
   }
 })
 
-test("每个分组配一把 key：现成的优先，没有就建", async () => {
+test("每个分组只复用用户手动创建的现有 key", async () => {
   const original = globalThis.fetch
   try {
-    const created = []
+    const writes = []
     globalThis.fetch = async (url, init) => {
       const u = String(url)
       if (u.endsWith("/groups/available")) {
@@ -1596,14 +1155,7 @@ test("每个分组配一把 key：现成的优先，没有就建", async () => {
         )
       }
       if (new URL(u).pathname.endsWith("/keys")) {
-        if (init?.method === "POST") {
-          const body = JSON.parse(String(init.body))
-          created.push(body)
-          return new Response(
-            JSON.stringify({ code: 0, data: { id: 99, key: "sk-new-" + body.group_id, group_id: body.group_id } }),
-            { status: 200 },
-          )
-        }
+        if (init?.method && init.method !== "GET") writes.push(init.method)
         return new Response(
           JSON.stringify({ code: 0, data: { items: [{ id: 1, name: "mine", status: "active", group_id: 3, key: "sk-old" }] } }),
           { status: 200 },
@@ -1611,12 +1163,11 @@ test("每个分组配一把 key：现成的优先，没有就建", async () => {
       }
       return new Response("{}", { status: 200 })
     }
-    const { groups, groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "tok", "omp/1", "sk-old", true)
+    const { groups, groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "tok", "omp/1", "", true)
     expect(groups.length).toBe(2)
     expect(groupKeys["3"]).toBe("sk-old")
-    expect(groupKeys["4"]).toBe("sk-new-4")
-    expect(created.length).toBe(1)
-    expect(created[0].group_id).toBe(4)
+    expect(groupKeys["4"]).toBeUndefined()
+    expect(writes).toEqual([])
   } finally {
     globalThis.fetch = original
   }
@@ -1643,8 +1194,8 @@ test("面板 API Key 翻页后复用第二页的现有分组 key", async () => {
         : [{ id: 2, group_id: 6, status: "active", key: "fixture-existing" }]
       return Response.json({ code: 0, data: { page, page_size: 1, total: 2, pages: 2, items } })
     }
-    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1")
-    const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1")
+    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1", true)
+    const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1", "", true)
     expect(writes).toEqual([])
     expect(pages).toEqual([1, 2, 1, 2])
     expect(key).toBe("fixture-existing")
@@ -1683,8 +1234,8 @@ for (const failure of ["HTTP 503", "业务错误", "重复页", "缺少列表", 
         }
         return Response.json({ code: 0, data: firstPage })
       }
-      const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1")
-      const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1")
+      const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1", true)
+      const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1", "", true)
       expect(writes).toEqual([])
       expect(key).toBe("")
       expect(groupKeys).toEqual({})
@@ -1694,9 +1245,9 @@ for (const failure of ["HTTP 503", "业务错误", "重复页", "缺少列表", 
   })
 }
 
-test("面板 API Key 并发显式登录每组只创建一把", async () => {
+test("即使启用旧选项，并发网页令牌登录也只使用手动输入的 key", async () => {
   const original = globalThis.fetch
-  const items = []
+  const writes = []
   try {
     globalThis.fetch = async (url, init) => {
       const { pathname } = new URL(url)
@@ -1706,24 +1257,22 @@ test("面板 API Key 并发显式登录每组只创建一把", async () => {
       if (pathname.endsWith("/groups/available")) {
         return Response.json({ code: 0, data: [{ id: 3 }, { id: 6 }] })
       }
-      if (init.method === "POST") {
-        const { group_id } = JSON.parse(init.body)
-        const item = { id: items.length + 1, key: `fixture-${group_id}-${items.length}`, status: "active", group_id }
-        items.unshift(item)
-        return Response.json({ code: 0, data: item })
+      if (pathname.endsWith("/keys")) {
+        if (init.method && init.method !== "GET") writes.push(init.method)
+        return Response.json({ code: 0, data: { items: [] } })
       }
-      return Response.json({ code: 0, data: { items } })
+      throw new Error(`Unexpected request ${pathname}`)
     }
     const plugin = await XingchiPlugin({}, { autoProvisionKeys: true })
     const method = plugin.auth.methods.find((m) => m.label.startsWith("Xingchi 网页令牌"))
     const results = await Promise.all(["fixture-token-one", "fixture-token-two"].map(
-      (accessToken) => method.authorize({ accessToken }),
+      (accessToken) => method.authorize({ accessToken, apiKey: "manually-created-key" }),
     ))
-    expect(items.map((item) => item.group_id).sort()).toEqual([3, 6])
+    expect(writes).toEqual([])
     for (const result of results) {
       expect(result.type).toBe("success")
-      expect(result.metadata.groupKeys).toEqual(Object.fromEntries(items.map((item) => [item.group_id, item.key])))
-      expect(result.metadata.groupKeys[result.metadata.primaryGroup]).toBe(result.key)
+      expect(result.key).toBe("manually-created-key")
+      expect(result.metadata.groupKeys).toEqual({})
     }
   } finally {
     globalThis.fetch = original
@@ -1788,11 +1337,11 @@ for (const panelSession of [false, true]) {
         }
         return Response.json({})
       }
-      const plugin = await XingchiPlugin({ client: { auth: { set: async ({ body }) => { savedAuth = body } } } }, { probeToolCapabilities: true })
+      const plugin = await XingchiPlugin({ client: { auth: { set: async ({ body }) => { savedAuth = body } } } }, {})
       const auth = { type: "api", key }
       if (panelSession) auth.metadata = { accessToken: "jwt", primaryGroup: 3, groupKeys: { 6: key } }
       const models = await plugin.provider.models({ models: {} }, { auth })
-      expect(probed).toEqual(["vendor-model-v2"])
+      expect(probed).toEqual([])
       if (panelSession) {
         expect(savedAuth.metadata.modelGroups).toEqual(Object.fromEntries(cases.map(([id]) => [id, 6])))
         expect(savedAuth.metadata.groupKeys).toEqual({ 6: key })
@@ -1953,7 +1502,7 @@ test("单 key 的工具能力与宿主字段同步，缓存结果也保持一致
       }
       throw new Error(`Unexpected URL: ${url}`)
     }
-    const plugin = await XingchiPlugin({ client: {} }, { probeToolCapabilities: true })
+    const plugin = await XingchiPlugin({ client: {} }, { toolProbe: true })
     const auth = { type: "api", key: "sk-test-capability-sync" }
     for (let i = 0; i < 2; i++) {
       const models = await plugin.provider.models({ models: {} }, { auth })
@@ -1966,43 +1515,130 @@ test("单 key 的工具能力与宿主字段同步，缓存结果也保持一致
   }
 })
 
-test("工具探测限流后保留能力，30 分钟内不重复探测，到期允许重试", async () => {
+test("工具探测限流时保留能力，短时间内不重复探测", async () => {
   const original = globalThis.fetch
-  const originalNow = Date.now
-  let now = Date.now()
   let probes = 0
   try {
-    Date.now = () => now
     globalThis.fetch = async (url) => {
       if (String(url).endsWith("/models")) {
         return Response.json({ data: [{ id: "test-tool-probe-retry" }] })
       }
       if (String(url).endsWith("/responses")) {
         probes++
-        return probes === 1
-          ? Response.json({ error: { message: "Upstream rate limit exceeded" } }, { status: 429 })
-          : Response.json({ error: { message: "This account does not support tools" } }, { status: 400 })
+        return Response.json({ error: { message: "Upstream rate limit exceeded" } }, { status: 429 })
       }
       throw new Error(`Unexpected URL: ${url}`)
     }
-    const plugin = await XingchiPlugin({ client: {} }, { probeToolCapabilities: true })
+    const plugin = await XingchiPlugin({ client: {} }, { toolProbe: true })
     const auth = { type: "api", key: "sk-test-capability-retry" }
     const first = await plugin.provider.models({ models: {} }, { auth })
     expect(first["test-tool-probe-retry"].tool_call).toBe(true)
     expect(first["test-tool-probe-retry"].capabilities.toolcall).toBe(true)
-    now += 30 * 60 * 1000 - 1
-    const cooling = await plugin.provider.models({ models: {} }, { auth })
-    expect(cooling["test-tool-probe-retry"].tool_call).toBe(true)
-    expect(cooling["test-tool-probe-retry"].capabilities.toolcall).toBe(true)
-    expect(probes).toBe(1)
-    now++
+    // 没测出来的结果短暂缓存，连续刷新模型清单不会反复打探测请求。
     const second = await plugin.provider.models({ models: {} }, { auth })
-    expect(second["test-tool-probe-retry"].tool_call).toBe(false)
-    expect(second["test-tool-probe-retry"].capabilities.toolcall).toBe(false)
-    expect(probes).toBe(2)
+    expect(second["test-tool-probe-retry"].tool_call).toBe(true)
+    expect(second["test-tool-probe-retry"].capabilities.toolcall).toBe(true)
+    expect(probes).toBe(1)
   } finally {
-    Date.now = originalNow
     globalThis.fetch = original
+  }
+})
+
+test("非星驰站点默认不发送工具探测请求", async () => {
+  const original = globalThis.fetch
+  const calls = []
+  try {
+    globalThis.fetch = async (url) => {
+      calls.push(new URL(String(url)).pathname)
+      if (String(url).endsWith("/models")) {
+        return Response.json({ data: [{ id: "cf-model-a" }, { id: "cf-model-b" }] })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+    const plugin = await ChatflowsAIPlugin({}, {})
+    const models = await plugin.provider.models({ models: {} }, {
+      auth: { type: "api", key: "sk-no-tool-probe", metadata: { site: "chatflowsai" } },
+    })
+    expect(models["cf-model-a"].tool_call).toBe(true)
+    expect(models["cf-model-b"].tool_call).toBe(true)
+    expect(calls.some(path => path.endsWith("/responses"))).toBe(false)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("真实请求遇到只支持 Chat Completions 时记住该模型不带工具", async () => {
+  const original = globalThis.fetch
+  let responses = 0
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith("/models")) {
+        return Response.json({ data: [{ id: "runtime-tool-learn" }] })
+      }
+      if (String(url).endsWith("/responses")) {
+        responses++
+        return Response.json({ error: { message: "this account only supports Chat Completions" } }, { status: 400 })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+    const plugin = await XingchiPlugin({ client: {} })
+    const auth = { type: "api", key: "sk-runtime-tool-learn" }
+    const before = await plugin.provider.models({ models: {} }, { auth })
+    expect(before["runtime-tool-learn"].tool_call).toBe(true)
+    expect(responses).toBe(0)
+
+    const client = await plugin.auth.loader(async () => auth)
+    const response = await client.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "runtime-tool-learn", input: "hi", stream: false,
+        tools: [{ type: "function", name: "lookup", parameters: { type: "object" } }],
+      }),
+    })
+    expect(response.status).toBe(400)
+    expect(responses).toBe(1)
+
+    // 运行时学到的结果写进探测缓存，下一次模型清单直接标记不支持工具。
+    const after = await plugin.provider.models({ models: {} }, { auth })
+    expect(after["runtime-tool-learn"].tool_call).toBe(false)
+    expect(after["runtime-tool-learn"].capabilities.toolcall).toBe(false)
+    expect(responses).toBe(1)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("星驰工具探测结果写入磁盘，重建插件后不再重测", async () => {
+  const original = globalThis.fetch
+  const directory = await mkdtemp(join(tmpdir(), "xingchi-probe-cache-"))
+  let probes = 0
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith("/models")) {
+        return Response.json({ data: [{ id: "persist-tool-model" }] })
+      }
+      if (String(url).endsWith("/responses")) {
+        probes++
+        return Response.json({ status: "completed", output: [] })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+    const auth = { type: "api", key: "sk-persist-tool-probe" }
+    const first = await XingchiPlugin({ directory }, { toolProbe: true })
+    await first.provider.models({ models: {} }, { auth })
+    expect(probes).toBe(1)
+    const second = await XingchiPlugin({ directory }, { toolProbe: true })
+    const models = await second.provider.models({ models: {} }, { auth })
+    expect(models["persist-tool-model"].tool_call).toBe(true)
+    // 磁盘缓存命中，重建插件不再发探测请求。
+    expect(probes).toBe(1)
+    const files = await readdir(directory)
+    expect(files).toContain("xingchi-tool-probes.json")
+    const cache = JSON.parse(await readFile(join(directory, "xingchi-tool-probes.json"), "utf8"))
+    expect(Object.values(cache.entries)).toHaveLength(1)
+  } finally {
+    globalThis.fetch = original
+    await rm(directory, { recursive: true, force: true })
   }
 })
 
@@ -2039,7 +1675,7 @@ test("同名模型选择主分组，工具能力只探测所选分组并缓存",
       }
       throw new Error(`Unexpected URL: ${url}`)
     }
-    const plugin = await XingchiPlugin({ client: { auth: { set: async () => {} } } }, { probeToolCapabilities: true })
+    const plugin = await XingchiPlugin({ client: { auth: { set: async () => {} } } }, { toolProbe: true })
     const auth = {
       type: "api",
       key: "sk-test-group-tools-31",

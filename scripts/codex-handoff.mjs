@@ -7,6 +7,7 @@ import { createInterface } from "node:readline"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { createTurnLimitCache, isTurnLimit, turnLimitScope } from "../turn-limits.mjs"
+import { SITES, resolveSite } from "../sites.mjs"
 
 const ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
 const runFile = promisify(execFile)
@@ -167,21 +168,30 @@ export async function readMagpieOptions(configFile, pluginDirectory) {
   return {}
 }
 
-export async function readHandoffTurnLimit(model, directory, baseUrl = "https://api.xingchiapi.com/v1") {
-  const routed = typeof model === "string" ? model.match(/^xingchi\/(.+)$/) : null
+const ROUTED_MODEL = new RegExp(`^(${Object.values(SITES).map(site => site.id).join("|")})\\/(.+)$`)
+
+export async function readHandoffTurnLimit(model, directory, baseUrl = SITES.xingchi.baseUrl) {
+  const routed = typeof model === "string" ? model.match(ROUTED_MODEL) : null
   if (!routed) return undefined
+  const provider = routed[1]
   let accounts
   try { accounts = JSON.parse(await readFile(join(directory, "plugin-auth.json"), "utf8")) } catch { return undefined }
-  const marked = routed[1].match(/^(.*)-g(\d+)$/)
-  const apiModel = marked?.[1] ?? routed[1]
+  const marked = routed[2].match(/^(.*)-g(\d+)$/)
+  const apiModel = marked?.[1] ?? routed[2]
   const cache = createTurnLimitCache(directory)
   const limits = []
   for (const [id, account] of Object.entries(accounts ?? {})) {
-    if (id !== "xingchi" && !id.startsWith("xingchi#")) continue
+    if (id !== provider && !id.startsWith(`${provider}#`)) continue
     const primary = account?.key ?? account?.access ?? account?.metadata?.apiKey ?? ""
     if (!primary) continue
-    const key = marked ? account.metadata?.groupKeys?.[marked[2]] ?? primary : primary
-    const limit = await cache.get(turnLimitScope(baseUrl, key, apiModel))
+    let site
+    // 旧版合并供应商的账号仍在 xingchi 下，按 metadata.site 找实际站点。
+    try { site = resolveSite(account?.metadata?.site ?? provider) } catch { continue }
+    const group = marked?.[2] ?? account.metadata?.modelGroups?.[apiModel]
+    const key = group ? account.metadata?.groupKeys?.[group] : primary
+    if (!key) continue
+    const gateway = site.id === "xingchi" ? baseUrl : site.baseUrl
+    const limit = await cache.get(turnLimitScope(gateway, key, apiModel))
     if (isTurnLimit(limit)) limits.push(limit)
   }
   return limits.length ? Math.min(...limits) : undefined
@@ -190,7 +200,7 @@ export async function readHandoffTurnLimit(model, directory, baseUrl = "https://
 export async function runHandoff(event, { mode, project, stateDir, connect = appServer, openThread,
   getTurnLimit = async () => undefined }) {
   if (mode === "off" || event?.hook_event_name !== "Stop" || event.stop_hook_active ||
-      !ID.test(event.session_id ?? "") || typeof event.model !== "string" || !event.model.startsWith("xingchi/") ||
+      !ID.test(event.session_id ?? "") || typeof event.model !== "string" || !ROUTED_MODEL.test(event.model) ||
       typeof event.cwd !== "string" || !isAbsolute(event.cwd) || typeof event.transcript_path !== "string" ||
       !isAbsolute(event.transcript_path)) return {}
   const cwd = await realpath(event.cwd)
@@ -200,13 +210,13 @@ export async function runHandoff(event, { mode, project, stateDir, connect = app
   if (history.provider !== "magpie") return {}
   const limit = await getTurnLimit(event.model)
   if (!isTurnLimit(limit) || limit < 2) {
-    return mode === "preview" ? { systemMessage: `星驰会话已有 ${history.count} 个 Codex 用户回合；当前没有可用的轮次上限观察值，没有创建续接会话。` } : {}
+    return mode === "preview" ? { systemMessage: `网关会话已有 ${history.count} 个 Codex 用户回合；当前没有可用的轮次上限观察值，没有创建续接会话。` } : {}
   }
   // The handoff's own first round must not immediately trigger another handoff.
   const threshold = Math.max(2, limit - 5)
   if (history.count < threshold) return {}
   if (mode === "preview") {
-    return { systemMessage: `星驰会话已有 ${history.count} 个 Codex 用户回合；已观察上限 ${limit}，续接阈值 ${threshold}。自动续接预览，没有创建会话。` }
+    return { systemMessage: `网关会话已有 ${history.count} 个 Codex 用户回合；已观察上限 ${limit}，续接阈值 ${threshold}。自动续接预览，没有创建会话。` }
   }
   if (mode !== "auto") return {}
 
@@ -251,12 +261,12 @@ export async function runHandoff(event, { mode, project, stateDir, connect = app
       throw new Error("新会话的交接回复未完成")
     }
     try {
-      await server.call("thread/name/set", { threadId: newId, name: `星驰续接 · ${titleTime.format(createdAt)}` })
+      await server.call("thread/name/set", { threadId: newId, name: `网关续接 · ${titleTime.format(createdAt)}` })
       nameSet = true
     } catch {}
   } catch (error) {
     const hint = newId ? ` 新会话 ID：${newId}。` : ""
-    return { systemMessage: `星驰自动续接未完成：${error.code || error.message}。${hint}` }
+    return { systemMessage: `网关自动续接未完成：${error.code || error.message}。${hint}` }
   } finally {
     server.close()
     await marker?.close()
@@ -271,7 +281,7 @@ export async function runHandoff(event, { mode, project, stateDir, connect = app
       navigation = `未能打开 Codex 桌面端。${manual}`
     }
   }
-  return { systemMessage: `已创建星驰续接会话：${newId}。${nameSet ? "" : "未能写入创建时间标题。"}${navigation}` }
+  return { systemMessage: `已创建网关续接会话：${newId}。${nameSet ? "" : "未能写入创建时间标题。"}${navigation}` }
 }
 
 async function main() {
@@ -308,7 +318,7 @@ async function main() {
       getTurnLimit: model => readHandoffTurnLimit(model, dirname(configFile), settings.baseUrl),
     })))
   } catch (error) {
-    console.log(JSON.stringify({ systemMessage: `星驰自动续接未运行：${error.code || "请检查钩子输入和项目路径"}。` }))
+    console.log(JSON.stringify({ systemMessage: `网关自动续接未运行：${error.code || "请检查钩子输入和项目路径"}。` }))
   }
 }
 

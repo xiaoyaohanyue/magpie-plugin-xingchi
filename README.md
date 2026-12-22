@@ -1,6 +1,23 @@
 # magpie-plugin-xingchi
 
-星驰 API 网关（<https://api.xingchiapi.com>）的 magpie / OpenCode 供应商插件。
+星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO 与 JarvisAI 编程网关的 magpie / OpenCode 供应商插件。
+
+| 站点 | API 网关 | 账号面板 |
+| --- | --- | --- |
+| Xingchi（星驰） | <https://api.xingchiapi.com> | <https://xingchiapi.com> |
+| ChatflowsAI | <https://ai.chatflowsai.com> | <https://ai.chatflowsai.com> |
+| OmniAI | <https://sub.omniai.cc> | <https://sub.omniai.cc> |
+| Apifuli（AI福利站） | <https://apifuli.com> | <https://apifuli.com> |
+| Apikey Casa（福利站） | <https://apikey.casa> | <https://apikey.casa> |
+| 轻享AI | <https://gogo.aiqingxiang.xyz> | <https://gogo.aiqingxiang.xyz> |
+| OpenMinds | <https://openminds.one> | <https://openminds.one> |
+| AGI | <https://api.duduplus.cv> | <https://api.duduplus.cv> |
+| KEY RUO | <https://api.keyruo.com> | <https://api.keyruo.com> |
+| JarvisAI | <https://jarvisai.to> | <https://jarvisai.to> |
+
+十个站点共用 Responses 协议适配、余额读取与签到处理（AGI、KEY RUO 没有签到活动，OpenMinds 为每日领取）；动态对话限制只用于需要的站点，
+Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 关闭轮次学习与历史封装；KEY RUO 启用自适应的轮数学习与历史封装。下面带日期的线上实测记录来自星驰，
+不代表其他站点也已完成真实账号验证；各站点的具体模型、分组、签到活动及轮次上限以上游返回为准。
 
 网关是 OpenAI Responses 兼容的编程客户端网关，只放行已知的编程客户端；插件负责
 三件网关特有的事：**User-Agent 白名单**、**Responses 协议改写**和**每日签到**。
@@ -8,8 +25,8 @@
 ## 安装
 
 ```sh
-magpie plugin add postdare/magpie-plugin-xingchi   # 从 GitHub 装
-magpie plugin login xingchi                        # 选一种登录方式
+magpie plugin add xiaoyaohanyue/magpie-plugin-xingchi # 从 GitHub 装
+magpie plugin login xingchi                        # 或 chatflowsai / omniai / apifuli / apikey-casa / qingxiang / openminds / agi / keyruo / jarvisai
 magpie provider test xingchi                       # 冒烟
 magpie quota                                       # 看额度
 ```
@@ -20,27 +37,82 @@ magpie quota                                       # 看额度
 magpie plugin add ./magpie-plugin-xingchi
 ```
 
-之后模型以 `xingchi/gpt-5.6` 这样的 id 出现。
+## 从原仓库同步
+
+本 fork 保留 `2228293026/magpie-plugin-xingchi` 为上游，并在其基础上合并多站点支持。克隆本仓库后，先添加上游远端：
+
+```sh
+git remote add upstream https://github.com/2228293026/magpie-plugin-xingchi.git
+git fetch upstream
+```
+
+原仓库发布更新后，在干净的 `main` 工作区合并上游、跑完整测试，再推回自己的 fork：
+
+```sh
+git switch main
+git fetch upstream
+git merge upstream/main
+bun test
+git push origin main
+```
+
+使用 merge 保留上游提交历史；如遇冲突，在合并后解决并通过测试再推送。不要用上游分支覆盖 fork，也不要对已推送的 `main` 做强制推送。多站点功能已纳入本仓库的提交，不需要每次从 Kaipol 再合并。
+
+插件向 Magpie 提供十个**独立供应商**，分别登录、分别保存账号：
+
+| 供应商 | 登录命令 | 模型 id 前缀 |
+| --- | --- | --- |
+| `xingchi` | `magpie plugin login xingchi` | `xingchi/…` |
+| `chatflowsai` | `magpie plugin login chatflowsai` | `chatflowsai/…` |
+| `omniai` | `magpie plugin login omniai` | `omniai/…` |
+| `apifuli` | `magpie plugin login apifuli` | `apifuli/…` |
+| `apikey-casa` | `magpie plugin login apikey-casa` | `apikey-casa/…` |
+| `qingxiang` | `magpie plugin login qingxiang` | `qingxiang/…` |
+| `openminds` | `magpie plugin login openminds` | `openminds/…` |
+| `agi` | `magpie plugin login agi` | `agi/…` |
+| `keyruo` | `magpie plugin login keyruo` | `keyruo/…` |
+| `jarvisai` | `magpie plugin login jarvisai` | `jarvisai/…` |
+
+每个供应商都有浏览器登录、API key 和网页令牌三种方式；账号、额度、签到、
+分组模型列表和请求转发都只属于该供应商。同一邮箱在不同站点是两个独立账号，互不覆盖。
+Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 只适配签到/余额和常规供应商能力，
+**不使用对话轮次学习与历史封装**；KEY RUO 使用自适应的轮次学习与历史封装。
+
+浏览器登录会打开对应站点的 `/login`，每次使用独立的临时 profile。网页令牌格式
+与下文相同，需从对应站点获取；只有 API key 时选择该供应商的「API key」方式。
+
+`userAgent`、`historyPacking` 等通用选项作用于十个供应商。`baseUrl`、`panelBaseUrl`
+只覆盖星驰地址，不会把其他站点的账号改道到这个地址。
+浏览器登录默认使用站点面板地址；自定义网关对应其他登录面板时，需同时设置 `panelBaseUrl`。
+
+旧版本曾把三个站点合并在 `xingchi` 供应商下登录。那批账号仍可继续使用：
+`xingchi` 会按账号里的站点标记路由，无需重新登录；新账号请使用各自的供应商。
+
+动态轮次和模型回复预算继续按实际网关、key 和模型分别缓存，分组缓存也按站点隔离。
+ChatflowsAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 不写这些观察值，
+请求始终带原始历史发送，也不做本地轮次拒绝；KEY RUO 与其他启用轮次学习的站点一样写入观察值。Codex 续接钩子会读取各供应商账号和实际模型分组的观察值。
 
 ## 三种登录方式
 
-`magpie plugin login xingchi` 会让你选：
+每个供应商各列出三种登录方式。下面以 Xingchi 为例，其他供应商选择相同方式时
+使用各自的账号和凭据：
 
 | 方式 | 怎么填 | 能用模型 | 能自动签到 |
 | --- | --- | --- | --- |
-| **Xingchi 浏览器登录** | 点一下，在弹出的浏览器里登录 | ✅ | ✅ |
+| **Xingchi 浏览器登录** | 手动创建并分配分组 API key；填入后再在弹出的浏览器登录 | ✅ | ✅ |
 | **Xingchi API key** | `sk-…` | ✅ | ❌ |
-| **Xingchi 网页令牌** | 浏览器里的 `access_token` | ✅ | ✅ |
+| **Xingchi 网页令牌** | 浏览器里的 `access_token` 和手动创建的 API key | ✅ | ✅ |
 
-### 浏览器登录（有桌面环境时推荐）
+### 浏览器登录（推荐）
 
 选「Xingchi 浏览器登录」后，插件会起一个独立的 Chrome / Edge 窗口并打开
 <https://xingchiapi.com/login>。你在那个窗口里正常登录（邮箱密码 + Turnstile，
-或者 linux.do / GitHub 第三方登录都行），**登录完插件自动接手**，不用复制任何东西。
+或者 linux.do / GitHub 第三方登录都行），**登录完插件自动接手**。启动前需先在面板
+手动创建并分配 API key，登录时把 key 填入插件的提示框。
 
 插件做的是：给浏览器开一个调试端口，用 CDP 读页面里的
-`localStorage.auth_token` / `refresh_token`，再从面板已绑定分组的 key 中挑一把供网关用。
-整个过程不需要你的密码，也不会默认新建或改绑 key。
+`localStorage.auth_token` / `refresh_token`，再拿这个会话去面板的
+`/api/v1/keys` 只读取已有 key 来识别分组；网关使用你手动填入的 key。插件不会创建、修改或改绑面板 API key。
 
 每次登录都会创建全新的独立浏览器 profile，存放在以下目录的 `login-*` 子目录中：
 
@@ -56,29 +128,11 @@ magpie plugin add ./magpie-plugin-xingchi
 - `XINGCHI_BROWSER` —— 指定浏览器可执行文件（默认自动找 Chrome / Edge）
 - `XINGCHI_PROFILE` —— 指定临时 profile 的父目录，每次登录仍创建新的 `login-*` 子目录
 
-`XINGCHI_BROWSER` 必须指向运行 Magpie 的同一台机器上安装的浏览器，不能指向桌面电脑上的浏览器。
-
-### 服务器 / Docker / 无桌面环境登录
-
-无桌面环境请选择登录方式中的 **Xingchi 网页令牌**。`magpie plugin login xingchi 3` 可直接选择该方式；
-在任意已登录星驰的浏览器控制台执行以下命令，复制结果并粘贴到令牌输入框：
-
-```js
-copy(JSON.stringify({
-  access_token: localStorage.getItem("auth_token"),
-  refresh_token: localStorage.getItem("refresh_token"),
-}))
-```
-
-若使用 Magpie Web UI，可直接选择 **Xingchi 网页令牌（服务器/Docker 可用，无需浏览器，可自动签到）**。
-API key 登录仍可调用模型，但不能访问需要网页登录 JWT 的签到、专属额度和抽奖接口。
-
-浏览器登录报错 `Chrome or Edge was not found` 时，使用上述网页令牌方式。不要把远程电脑上的浏览器路径填入服务器的 `XINGCHI_BROWSER`。
-
 ### 为什么签到不能只靠 API key
 
-签到接口在面板的 `/api/v1/user/checkin` 下，鉴权走的是**网页登录的 JWT**，
-不是 API key（拿 API key 去调会被判成 `INVALID_TOKEN`）。而面板登录被
+签到的状态与领取都用**网页登录的 JWT**，不是 API key（拿 API key 去调会被判成
+`INVALID_TOKEN`）。星驰挂在面板的 `/api/v1/user/checkin` 下；ChatflowsAI 和 OmniAI
+使用自定义签到页 `/checkin/` 的 `/api/checkin/status` 与 `/api/checkin`。面板登录被
 Cloudflare Turnstile 挡着，程序化提交会被拒（`turnstile verification failed`），
 所以要么用真浏览器登录（上面的浏览器登录），要么手动复制一次令牌（网页令牌方式）。
 
@@ -91,38 +145,35 @@ Cloudflare Turnstile 挡着，程序化提交会被拒（`turnstile verification
  Please contact the administrator to assign it to a group.","type":"permission_error"}}
 ```
 
-默认情况下，插件只会复用已绑定分组的 key；不会自动创建 key、改绑未分组的 key 或扫描后为每个分组建 key。
-如果账号没有已绑定分组的 key，请先到星驰面板创建并绑定，再登录。
+请在面板里手动创建 key，并为它分配分组。插件不会代建或改绑 key：
 
-只有显式启用 `autoProvisionKeys` 后，插件才会按旧行为创建/改绑所需 key；这会修改面板账号：
-
-1. 先看面板里现有的 key，**只挑已经绑定分组的**；
-2. 没有的话，从 `/api/v1/groups/available` 取一个可用分组；
-3. 如果有一把插件自己建的（名字是 `magpie`）没绑分组，给它补上分组；
-4. 都没有就新建一把，**并且带上 `group_id`**。
+1. 选择你要使用的分组，在该站点面板手动创建 API key 并绑定这个分组；
+2. 浏览器登录时在提示框中填入该 key；网页令牌登录时同时填入 access token 和该 key；
+3. 如果要显示多个分组的模型，为每个分组分别手动创建并绑定一把 key。插件只读取已有 key，不会替你创建或修改。
 
 ### 多账号
 
 同一个供应商可以登录多个账号，每个账号单独记一套凭据：
 
 ```sh
-magpie plugin login xingchi   # 再来一次，用另一个账号登录
+magpie plugin login xingchi      # 再来一次，用另一个星驰账号登录
+magpie plugin login chatflowsai  # ChatflowsAI 是另一个供应商
 ```
 
-插件会把面板里的邮箱作为账号标识（`accountId`）交给 magpie，所以不同邮箱的
-登录会被存成不同账号，在供应商页和路由组里可以分别选、分别签到、分别看额度。
-用同一个邮箱重复登录则是替换掉原账号。
+插件会把面板里的邮箱作为账号标识（`accountId`）交给 magpie。同一供应商内不同邮箱
+会被存成不同账号，在供应商页和路由组里可以分别选、分别签到、分别看额度；
+同一供应商用同一个邮箱重复登录则是更新原账号。十个供应商之间账号完全独立，互不覆盖。
 
 ### 专属额度
 
-通过「Xingchi 浏览器登录」或「Xingchi 网页令牌」登录后，可在账号用量卡片查看专属额度。只用 API key 登录的账号无法读取专属额度。
+通过该供应商的「浏览器登录」或「网页令牌」登录后，可在账号用量卡片查看专属额度。只用 API key 登录的账号无法读取专属额度。
 
 ### 每日签到
 
 签到走 magpie 的 `auth.checkin` 钩子：开了签到开关后，magpie 每个北京日为每个
 已登录账号调一次，结果显示在账号的用量卡片和设置里。
 
-**取令牌**：先在浏览器登录 <https://xingchiapi.com/dashboard>，然后在控制台执行
+**取令牌**：先在浏览器登录目标站点的面板（以 Xingchi 为例：<https://xingchiapi.com/dashboard>），然后在控制台执行
 
 ```js
 copy(JSON.stringify({
@@ -132,11 +183,11 @@ copy(JSON.stringify({
 ```
 
 把复制到的 JSON 整块粘进「网页 access_token」那一栏即可；`refresh_token` 会
-一并带出来（留空也能签，只是会话过期后要重新登录）。API key 那栏可以留空，
-插件会从面板已存在且已绑定分组的 key 中挑选；默认不会替账号新建 key。
+一并带出来（留空也能签，只是会话过期后要重新登录）。还必须在「API key」栏填入你
+已在面板手动创建并分配分组的 key；不支持留空自动选择，插件也不会创建或改绑 key。
 
 ```sh
-magpie plugin login xingchi   # 选「Xingchi 网页令牌」
+magpie plugin login xingchi   # 或 chatflowsai / omniai / apifuli / apikey-casa，选对应供应商的「网页令牌」
 ```
 
 之后：
@@ -145,7 +196,28 @@ magpie plugin login xingchi   # 选「Xingchi 网页令牌」
 magpie quota        # 额度窗口上会多一个「每日签到」条目
 ```
 
-面板接口实测：
+各站点的签到接口：
+
+| 站点 | 状态 / 领取 | 周期与奖励 |
+| --- | --- | --- |
+| Xingchi | `GET/POST /api/v1/user/checkin` | 由面板返回；通常北京时间 0 点重置 |
+| ChatflowsAI | `GET /api/checkin/status`、`POST /api/checkin` | 由站点返回；实测每日 12:00 重置，固定 50 额度 |
+| OmniAI | 同上 | 由站点返回；实测每日 0:00 重置，金额与连续天数随状态变化 |
+| Apifuli | `GET/POST /api/v1/redeem/checkin` | 由面板返回；北京时间 0 点重置，连续签到逐日提高人民币余额 |
+| Apikey Casa | 同上 | 由面板返回；北京时间 0 点重置，签到奖励直接进入余额 |
+| 轻享AI | `GET /api/v1/check-in/status`、`POST /api/v1/check-in` | 由面板返回；北京时间 0 点重置，奖励与连续天数看状态 |
+| OpenMinds | `GET /claim/api/status`、`POST /claim/api/daily` | 每日领取页 `/custom/claim` 的接口；北京时间 23:59 窗口自动领取，手动领取不受时段限制 |
+| AGI | 无签到活动 | 只接入供应商、余额与计费 |
+| KEY RUO | 无签到活动 | 只接入供应商、余额与计费 |
+| JarvisAI | `GET /perks/api/status`、`POST /perks/api/checkin` | 福利页 `/perks/` 的接口；状态在 `checkin` 子对象，金额与连签看状态；北京时间 0 点重置 |
+
+所有有签到的站点（星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、JarvisAI，以及 OpenMinds 每日领取）都会在额度刷新时
+顺带补签/领取（北京时间每日一次，失败 30 分钟后再试），不需要依赖 magpie `settings.json` 里
+`pluginCheckins` 的默认值，也不需要手动打开供应商签到开关；已签过或站点未开放时不会重复领取。
+OpenMinds 的自动领取只在北京时间 23:59 到当日结束的窗口内执行，窗口外额度刷新不会提前领取；
+手动 `auth.checkin` 不受时段限制。AGI 与 KEY RUO 没有签到活动，只显示余额与计费。
+
+星驰的接口返回：
 
 | 接口 | 返回 |
 | --- | --- |
@@ -153,52 +225,61 @@ magpie quota        # 额度窗口上会多一个「每日签到」条目
 | `POST /api/v1/user/checkin` | `{ status: { … }, amount }` |
 | 重复领取 | `{ code, message, reason: "CHECKIN_ALREADY_CLAIMED" }` |
 
+ChatflowsAI 与 OmniAI 的接口返回（字段按站点略有增减，插件按实际值读取）：
+
+| 接口 | 返回 |
+| --- | --- |
+| `GET /api/checkin/status` | `{ enabled, checked_in, can_checkin, amount, streak, next_reset_at, period_key }` |
+| `POST /api/checkin` | `{ code: 0, data: { amount, … } }` |
+| 重复领取 | HTTP 409 或 `{ code: 409, message }` |
+| 站点未部署签到 | HTTP 404 |
+
+Apifuli 与 Apikey Casa 的接口返回（Apikey Casa 没有 `consecutive_days` 时插件不显示连续天数）：
+
+| 接口 | 返回 |
+| --- | --- |
+| `GET /api/v1/redeem/checkin?month=YYYY-MM&page=1&page_size=1` | `{ enabled, checked_in, reward, consecutive_days, rewards, records }` |
+| `POST /api/v1/redeem/checkin` | `{ code: 0, data: { reward, consecutive_days, checked_in } }` |
+| 重复领取 | HTTP 409 或错误消息含「已签到/已领取」 |
+
+轻享AI（新版 Sub2API 签到）的接口返回：
+
+| 接口 | 返回 |
+| --- | --- |
+| `GET /api/v1/check-in/status` | `{ enabled, checked_in_today, today_reward, current_streak, streak_broken, base_reward }` |
+| `POST /api/v1/check-in` | `{ code: 0, data: { already_checked_in, reward_amount, koi_win? } }` |
+| 重复领取 | `already_checked_in: true` 或 HTTP 409 |
+
+OpenMinds 每日领取（`/custom/claim` 页面背后的接口，直接返回 JSON、不带 `{code,data}` 包装）的返回：
+
+| 接口 | 返回 |
+| --- | --- |
+| `GET /claim/api/status` | `{ enabled, claimed_today, claimed_amount, available, target_usd, balance }` |
+| `POST /claim/api/daily` | `{ amount }` |
+| 未登录/已领取 | HTTP 401 `{ error: "请先登录" }`，或状态里 `claimed_today: true` |
+
+JarvisAI 福利签到（`/perks/` 页面背后的接口，同样直接返回 JSON）的返回：
+
+| 接口 | 返回 |
+| --- | --- |
+| `GET /perks/api/status` | `{ user: { banned }, checkin: { done, amount, streak, tomorrow, ladder } }` |
+| `POST /perks/api/checkin` | `{ amount, streak, capped?, cap? }` |
+| 未登录/不可用 | HTTP 401 `{ error: "请先登录" }`，或状态里 `banned: true` |
+
 插件把结果映射成 magpie 的签到语义：
 
-| 面板状态 | outcome |
+| 站点状态 | outcome |
 | --- | --- |
 | `enabled: false` | `inactive`（站点没开签到活动） |
-| `claimed_today: true` | `done`（今天已签，带累计次数） |
-| 领取成功 | `claimed`（带 `credit` 额度与 `streak` 累计次数） |
-| `CHECKIN_ALREADY_CLAIMED` | `done` |
+| 状态接口 404 | `inactive`（站点没有提供签到） |
+| `claimed_today: true` / `checked_in: true` | `done`（今天已签，带累计次数或连续天数） |
+| 领取成功 | `claimed`（带 `credit` 额度和可用的 `streak`） |
+| `CHECKIN_ALREADY_CLAIMED` / HTTP 409 | `done` |
 | 会话过期且 refresh_token 也失效 | `failed`（提示重新登录） |
 
 会话过期时插件会用 `refresh_token` 调 `POST /api/v1/auth/refresh` 换一张新令牌，
 并把它写回账号，所以正常情况下不会中途掉线。浏览器登录的账号还挂了 magpie 的
 `auth.refresh` 钩子：令牌快过期时 magpie 会主动续期并写回。
-
-### 转盘抽奖 + 开盲盒
-
-星驰面板还有转盘抽奖和开盲盒：每消耗 500 额度得 1 次抽奖机会，每周一 0 点
-（北京时间）清零，不抽就浪费；转盘每次 5% 概率给「盲盒次数+1」。
-
-插件**按消耗驱动、且不连抽**：
-
-- 账号累计消费增长时检查新机会；已确认的剩余票和盲盒继续作为待办处理。
-  没有新消费或待办时使用缓存，每 30 分钟最多刷新一次显示状态；刷新发现的次数也会加入待办。
-- 每次最多做一个动作（开一个盒 / 抽一次），**因新消费触发**时两次之间至少间隔
-  **2 小时**。
-- 已经确认存在的剩余票/盒是待办，用 **3 分钟**短间隔尽快清空，避免拖到周一清零前抽不完。
-- 面板「约 2 分钟后计入」：消费后立刻查可能还没发新票，没抽到时最多再确认一轮，
-  之后才把消费记下不再追（多半是订阅计费不计入抽奖）。
-- 状态落在 `xingchi-lottery-gate.json`，进程重启也不会同一秒连抽；多账号各记各的。
-- 同账号的并发请求串行处理，多账号共享状态读取并原子保存；网络失败保留待办和消费检查点。
-- 抽奖与面板额度读取、令牌续期共用 3 秒预算，抽奖超时仍返回已读取的额度。
-
-账号用量卡片显示「可抽 N 次 · 待开盲盒 M 个」，抽完显示「本周已抽完（共 N 次）」。
-
-面板接口：
-
-| 接口 | 返回 |
-| --- | --- |
-| `GET /api/v1/lottery` | `{ enabled, available_tickets, available_blind_boxes, daily_limit, draws_today, reset_at, prizes, recent_draws }` |
-| `POST /api/v1/lottery/draw` | `{ prize_kind, prize_amount, available_tickets, available_blind_boxes, … }` |
-| `GET /api/v1/lottery/blind-box` | `{ enabled, available, prizes, wheel_chance, reset_at }` |
-| `POST /api/v1/lottery/blind-box/open` | `{ prize_kind, prize_amount, available }` |
-
-奖品种类 `prize_kind`：`balance`（余额）、`dedicated`（专属额度）、`blind_box`
-（盲盒次数+1）。错误码：`LOTTERY_NO_TICKET` / `LOTTERY_DAILY_LIMIT` /
-`LOTTERY_BUSY`（自动退避重试）/ `BLIND_BOX_NO_CHANCE`。抽奖失败不影响额度展示。
 
 ## 选 UA
 
@@ -216,7 +297,7 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
 
 ### 1. User-Agent 白名单
 
-网关按 UA 判定客户端，并对 Codex 和 OpenCode 检查最低版本。实测规则：
+网关按 UA 的**第一段**（`/` 之前）判定客户端，并对 Codex 和 OpenCode 检查最低版本。实测规则：
 
 - Codex CLI 需 `>= 0.150`，OpenCode 需 `>= 2.0`；
 - 大小写不敏感（`OPENCODE/1.0` 与 `opencode/1.0` 都放行）；
@@ -257,6 +338,7 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.178.0"
 | 预设 | 实际发送的 UA |
 | --- | --- |
 | `opencode`（默认） | `opencode/2.5.0` |
+| `deepseek` | `deepseek-harness/0.4.4` |
 | `claude` | `claude-cli/2.1.327 (external, cli)` |
 | `cline` | `Cline/3.0.74` |
 | `cursor` | `Cursor/1.0.3` |
@@ -265,33 +347,25 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.178.0"
 | `kilo` | `kilo-code/7.8.27` |
 | `roo` | `Roo-Code/3.0.0` |
 
-其他预设的客户端名和版本格式来自各客户端自己的 UA 构造方式。当前本机 Codex CLI 为
-`0.178.0`，可按 `codex --version` 的结果填写实际版本。
+每个预设的客户端名和版本号都取自该客户端自己（npm 上的当前版本 /
+客户端自己的 UA 构造代码），不是随手编的。
 
 不选时的行为：
 
 - 上游 agent 自带的 UA 若在白名单里就**原样保留**（例如 Claude Code 的
   `claude-cli/2.1.327 (external, cli)` 或 Codex CLI 的 `codex_cli_rs/0.178.0`），网关看到的仍是真实客户端；
 - 否则替换成默认的 `opencode/2.5.0`，满足网关要求的最低版本；
-- 若选中的 UA 被网关 403 拒绝（`client_not_allowed`），插件自动用默认 UA 重试一次。
+- 若选中的 UA 被网关 403 拒绝（`client_not_allowed` 或中文「仅支持最新交互式官方编程客户端」），插件自动用默认 UA 重试一次；
 - 若网关明确说明不支持无头批处理，插件不会换客户端身份重试；需改用其允许的交互式客户端。
 - 所有 `gpt-*` 和 `codex-*` 模型的请求与工具能力探测统一保留入站 Codex CLI UA；没有可识别的 Codex UA 时使用当前最新版 `codex_cli_rs/0.178.0`。这些路径不受 `userAgent` 覆盖影响，也不会回退成 OpenCode。GPT-6.2 Sol 在 2026-12-15 开始拒绝旧默认客户端身份。
 
 #### 默认 UA 会被单独拉黑
 
 白名单和版本号都满足，不等于放行：上游会按具体 UA 字符串拦截。2026-12-14 实测同一个
-`gpt-6.3-astra` 请求，只改 UA：
-
-| UA | 结果 |
-| --- | --- |
-| `opencode/2.4.5`（当时的默认值） | 403「仅支持最新交互式官方编程客户端使用…」 |
-| `opencode/2.5.0` | 200 |
-| `deepseek-harness/0.4.4` | 200 |
-| `Cursor/1.0.3` | 200 |
-
-所以默认值不能长期钉在一个版本上：`opencode/2.4.5` 被拦后，所有走默认 UA 的模型请求
-都会 403。当前默认值已提到 `opencode/2.5.0`（见 issue #13 的实测定位）。
-自选 `userAgent` 时请挑一个当前实测可用的新版本，不要沿用旧版本号。
+`gpt-6.3-astra` 请求只改 UA：`opencode/2.4.5`（旧默认值）回 403「仅支持最新交互式官方
+编程客户端使用…」，`opencode/2.5.0`、`deepseek-harness/0.4.4`、`Cursor/1.0.3` 回 200。
+默认值不能长期钉在一个版本上；当前默认值已提到 `opencode/2.5.0`。自选 `userAgent`
+时请挑当前实测可用的新版本，不要沿用旧版本号。KEY RUO 与星驰共用此门禁，同一修复对两者生效。
 
 #### GPT 与 Codex 模型的客户端身份
 
@@ -308,7 +382,7 @@ Claude 模型走 Anthropic Messages。星驰只放行系统提示里带 Claude C
 真 Claude Code 自带这句，原样不动。这相当于以 Claude Code 身份调用，可能违反星驰的使用规则。
 插件保留调用方的 UA，不对 Claude 使用 UA 预设或重试，也不发通用 Responses 工具探测。
 Claude Opus 4.8、5、5.5 声明 `low / medium / high / xhigh / max` 思考档位，
-Claude 的 `max` 不套用 GPT 的 `xhigh` 降级规则。
+Claude 的 `max` 不套用 GPT 的 `preserveMax`/`xhigh` 规则。
 
 ### 2. Responses 协议
 
@@ -320,60 +394,48 @@ Claude 的 `max` 不套用 GPT 的 `xhigh` 降级规则。
 | `store: true` 无链可用 | 强制 `store: false`，每轮全量回放上下文 |
 | `input` 数组里的 `system` / `developer` 角色被丢弃；只发这些角色时上游报 `One of "input" or "previous_response_id" … must be provided` | 提升为 `instructions`；若 input 里只剩 system，则降级成一条 user 消息 |
 
-**GPT 请求要区分两个入口**（[issue #19](https://github.com/2228293026/magpie-plugin-xingchi/issues/19)）：
-
-- **直连星驰**：选择 OpenAI Responses，基础地址填 `https://api.xingchiapi.com/v1`，由客户端调用 `/responses`。星驰已停用 `/v1/chat/completions`。参见 [OMP 示例](examples/omp-models.yml) 的 `api: openai-responses`。
-- **经 Magpie**：基础地址填 Magpie 的网关地址（本机默认 `http://127.0.0.1:3425/v1`），选择插件列出的 `xingchi/<模型 ID>`。插件将 GPT 模型声明为 `@ai-sdk/openai`，由 Magpie 把本地 Chat 请求转换为 Responses。只支持 Chat 的客户端也可以走这个入口。
-
-#### 上游故障恢复（可选，默认关闭）
-
-请求层可通过插件选项 `upstreamRecovery: true` 启用有界恢复：
-
-```json
-{ "upstreamRecovery": true }
-```
-
-- 仅用于同源 GPT 的 `POST /responses`，不改变模型、UA、权限或对话内容，不插入用户消息。
-- 只在 HTTP 错误或 SSE 开头的明确错误**尚未交付任何正文、推理、工具调用**时重试。
-  SSE 仍沿用最多 1 秒／64 KiB 的预读；超过预读边界、已经输出或中途断流时保持原错误，不能无损重放。
-- 临时上游错误、502/503/504 等最多额外重试两次，退避 2／5 秒；明确的上游
-  `loop detected` 最多额外尝试一次，等待至少 10 秒。所有故障恢复退避累计最多 15 秒。
-  `loop` 不一定是暂时故障，有限重试不能修复上游路由配置。
-- 遵守 `Retry-After`；若要求等待的时间超过退避预算，交还错误，不提前重试。
-- 客户端取消立即停止；鉴权、未分配分组的 key、余额／额度（包括专属余额）、模型不可用、上下文超限、内容过滤及永久参数错误不靠恢复重试，即使中间层把错误包装成 503 也一样。
-- 带服务端内置工具、后台模式、Claude、Chat Completions、跨域或非 POST 请求不参与此恢复。
-- 同一失败不会无限重发；重试耗尽后保留最后响应的状态和错误。额外请求可能消耗额度。
-  这里的上限是本插件的故障恢复上限，不包含宿主或客户端自己的重试。
-
-这是插件内部的请求重试，适用于通过 Magpie 使用星驰的不同客户端，不需要安装客户端扩展。
-它不会向客户端会话发送“继续”，也不能唤醒已经收到最终错误并暂停的客户端。
+`chat/completions` 形态的请求体（含 `messages`）原样放行。
 
 #### 会话轮次限制
 
-插件根据上游反馈动态学习会话上限，不固定为 20 或 100 轮：
+本节只适用于启用该能力的供应商。**Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 不参与**：插件不读取也不写入它们的轮次观察值，
+不封装历史、不因超限重试，请求按原始历史发送（仍会做 `store`、`previous_response_id`
+和 system/developer 角色等协议改写）。
 
-- **默认开启提前封装**（`presetTurnLimits: true`）。没有有效的模型回复预算时，
-  插件按 100 个模型条目做预算，达到 100 个才封装，保留最近 95 次原生调用。比如有 105 次已完成的独立工具调用，
-  首次发送时保留最近 95 次原生调用，前 10 次及结果写入历史 JSON。实际模型预算优先，包含零预算。
-  预设只作用于配置网关的非 Claude `POST /responses`，不设定用户轮次上限，也不触发 Codex 自动续接。
-  封装会改写 `input` 开头，上游的前缀缓存随之失效，因此不允许「提前 5 个位置就每轮重打包」：
-  打包后原生部分只有 95 条，要到再次达到上限才会重打包，期间前缀保持不变（见 issue #16）。
-  归档边界按 `repackQuantum`（默认 15 条模型条目）对齐：客户端每轮重发的是原始历史，
-  边界只由轮数推算，因此连续多轮落在同一个边界上、归档字节完全相同，只有跨过对齐位置时才整体前移一次。
-  真实 Claude Code 每轮约新增 3 个模型条目，15 条粒度意味着同一个归档大约能撑 5 轮；
-  把粒度调到 5 会让归档几乎每轮都在变，实测 12 轮里出现 12 个不同的归档。
-  重复的「当前请求」排在归档与附件之后，避免这条每轮都会变的文本把前缀提前打断。
-- 设置 `presetTurnLimits: false` 可关闭预设，只根据上游反馈合并历史。收到明确的 `session_turn_limit_exceeded` 后，
-  插件从结构化字段或中英文错误消息读取轮数，按新值封装原始历史并重试一次。
+插件根据上游反馈动态学习会话上限，不固定为 20 或 100 轮；对已经实测过的站点还会用已知上限提前压缩：
+
+- 星驰带一个模型轮数预设 100：2026-12-10 实测该分组 `gpt-6.1-sol` 在 105 轮历史时返回
+  “当前会话模型已回复 100 轮，达到上限”。插件把 100 作为上限，归档按 `repackQuantum`
+  对齐留出余量（默认 15 条粒度时原生约 95 个模型动作），在会话变长前压缩历史。
+- OmniAI 带一个模型轮数预设 100：2026-12-15 实测上游按同样措辞返回
+  “当前会话模型已回复 100 轮，达到上限”（与星驰同口径）。插件同样在触顶前提前压缩。
+- KEY RUO 带一个模型轮数预设 105：上游报错为“当前会话模型已回复 105 轮，达到上限”。
+  该站也可能把这类错误报成 `invalid_request_error`，插件会按消息里的
+  中英文轮数措辞识别并学习。
+- 预设是冷启动预算：一旦上游给出更紧的轮数反馈，学习值优先；学习值到期后回落到预设。
+  不想使用预设时把插件选项 `presetTurnLimits` 设为 `false`，只按上游报错动态学习。
+- 上限未知或缓存过期时，发送原始历史。收到明确的 `session_turn_limit_exceeded` 后，
+  从结构化字段或中英文错误消息读取轮数，按新值封装原始历史并重试一次。
 - 观察值按实际网关、API key 和模型隔离，分组切换使用该组的 key。
   缓存存放在 Magpie 配置目录的 `xingchi-turn-limits.json` 中，只包含密钥等信息的
   SHA-256 组合哈希、轮数和观察时间，不包含 API key 原文。
 - 缓存有效期为一小时，成功请求不会延长有效期。上限降低时，新的超限错误立即更新缓存；
-  模型预算到期后恢复预设，关闭预设时则等下一次上游反馈。插件不另外发送轮次探测请求。
-- UA 回退和轮次超限各最多重试一次；默认保留额度、限流、上下文 token 超限、网络和普通上游错误。
-  开启 `upstreamRecovery` 后，部分临时错误按上节策略处理；错误中没有可用轮数时仍不猜测上限。
+  上限提高时，缓存到期后重新发送原始历史，直到触及新的上限。这些请求也是实际业务请求，
+  不另外发送探测请求。
+- UA 回退和轮次超限各最多重试一次；额度、限流、上下文 token 超限、网络和普通上游错误
+  保留其原有失败结果。错误中没有可用轮数时不猜测上限。Sub2API 账号等待队列满的 429
+  （`gateway_queue_full` / `Too many pending requests`）例外：零输出时会在同一账号做
+  1.5s / 3s / 5s 的短退避重试（见下文“Too many pending requests”一节）。
 - 流式请求只预读至首个输出事件，最多等待一秒、检查 64 KiB。开头的明确超限可以重试；
   流已经开始转发后，只更新下一次请求的观察值，保留当前的失败事件，不重放已输出的内容或工具调用。
+- **路由区分**：限轮数供应商（星驰、OmniAI、KEY RUO）与不限轮数供应商
+  （ChatflowsAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI）分开处理。在限轮数
+  供应商上，原文能打包压进预算的长会话照常提前打包发送；打包后仍超预算（含未完成工具
+  调用无法安全打包、关闭 `historyPacking` 直接撞限）时，在调用上游之前就返回零输出 502
+  （错误码 `turn_limit_routed_away`），让 magpie 路由组直接换到不限轮数成员，不再把
+  长历史实际发过去触发 `session_turn_limit_exceeded`。打包重试用完仍被上游轮次拒绝时同样
+  转 502；已输出内容后不转，避免重复文本或工具调用。单供应商直连时这条 502 表现为
+  本次失败，可用 `/new` 新开会话；`routeAwayLongSessions: false` 可关闭此拦截。
 
 **用户轮次和模型回复次数是两种限制。** 上游除了按 user 消息数计算的轮次，还会限制一次请求里
 模型已经回复的次数，例如“当前会话模型已回复 105 轮”。后者在一条用户任务内连续调用工具时也会
@@ -388,7 +450,31 @@ Claude 的 `max` 不套用 GPT 的 `xhigh` 降级规则。
   推理条目和同一响应里的工具调用保持在同一侧，未完成的调用和跨边界的引用继续保留为原生条目。
 - 同一通道并发返回多个反馈时取较小的预算，迟到的较大数字不会把它抬高；预算同样一小时后过期。
 
-2026-11-25 13:05–13:07（北京时间），通过正在运行的 Magpie 网关验证上述模型回复限制（当时尚未启用提前封装）。
+**ChatflowsAI 不启用对话限制。** ChatflowsAI 已关闭本插件的对话轮次限制与历史封装：
+不按用户输入或模型动作计数，不在本地拒绝请求，不改写历史；上游自己的限制错误会原样透传。
+ChatflowsAI 仍保留整段缓冲，用来把中断的 200 流转成零输出的可切换错误。
+
+**追加式历史冻结（混合策略）。** 当学到的模型动作上限达到 96 以上，且原生模型动作超过该上限时，
+较早的闭合历史改为按文档式窗口冻结：每块最多 90 个模型动作，保留最近的原生动作（至少 6 个），
+块使用 `HISTORY_FREEZE_V1` 标记并带稳定的 `block=N` 编号；工具调用、结果、图片、文件和音频
+保留为原生内容。冻结块只追加、不重写；后续请求保留旧块，只冻结新的闭合历史，以减少缓存前缀
+变化。未决工具、未知类型和独立图片继续留在原生尾部。
+
+与新版 TAAF 冻结设计合并后，每条记录带稳定的 `block` / `seq` 编号，冻结块之后还会附加一条
+受限的 `[HISTORY_FREEZE_INDEX]` 索引：列出用户锚点与工具调用状态（是否观察到 output），
+默认最多 12 KiB，旧行先省略。索引指向 `block#N:seq#M`，冻结块本身仍是事实来源；如果用户
+轮次预算放不下这条索引，插件会自动去掉索引再冻结。冻结还会保证 `item_reference` 的目标和
+reasoning 与其后的模型动作落在同一段，任意 `*_call` / `*_output` 工具类型都能配对；可选
+`maxBlockTextBytes` 文本预算会把过大的片段留在原生侧，`prepareFreeze` / `measureHistory`
+可在发送前报告动作数、条目数和字节数。当前插件仍按学习到的上限决定何时触发，没有采用固定
+65% 的保守阈值。
+
+用户轮次限制优先：如果冻结块本身会超出用户轮次预算，整段回退到单归档格式；模型动作上限低于
+96 时也继续用单归档。因此低上限通道不受 90/6 窗口限制，高上限通道则获得更稳定的旧块结构。
+该冻结路径目前只经离线测试（结构、块稳定、图片、未决工具、回退），尚未在真实上游按 90/6
+窗口逐轮验证。
+
+2026-11-25 13:05–13:07（北京时间），通过正在运行的 Magpie 网关验证上述模型回复限制。
 每个请求带两条 user 消息，中间是已完成的工具调用及结果：
 
 | 经 Magpie 网关发送的历史 | 结果 |
@@ -497,7 +583,7 @@ Magpie 三项的响应头及对应的用量记录均确认服务商为 `xingchi`
 当 Responses 的 `input` 超过当前通道的**已观察上限**时，插件合并旧历史：
 
 - 最近的原生轮数为“已观察上限减 5”，至少保留一轮；更早的消息以带原始角色和字段的
-  JSON 封装为一条历史消息，保留可读原文与原始角色，不生成摘要。上限为 20 时，最近 **15 轮**原生，
+  JSON 封装为一条历史消息，不生成摘要、不删减原文。上限为 20 时，最近 **15 轮**原生，
   通常合并成 **16 条 user 消息**；上限为 10 时通常合并成 6 条，上限为 100 时通常合并成 96 条。
   工具依赖可能使原生历史保留更多轮，只有合并后不超过实际观察上限时才发送封装。
 - 最近的工具调用与结果保持原格式。跨越边界的工具引用会连同原始调用保留；若无法找到
@@ -505,19 +591,8 @@ Magpie 三项的响应头及对应的用量记录均确认服务商为 `xingchi`
 - 旧图片、文件、音频继续作为原生附件发送，历史 JSON 用编号关联它们。
 - 封装说明明确要求按原始角色和时间顺序阅读，延续尚有效的用户约束、纠正记录与未完成任务；
   区分助手陈述、工具证据和当前指令，保留精确路径、代码与数值，避免重复执行已经完成的工具调用。
-- 归档只排除顶层 `type: "reasoning"` 记录的 `encrypted_content`。该不透明密文进入
-  JSON 文本后无法作为原生推理状态复用，还会占用普通输入 token。可见推理摘要、其他字段、
-  用户文字及工具结果保持完整；嵌套业务对象里的同名字段也保持完整。近期原生 reasoning
-  的密文、未完成工具链和跨边界引用继续沿用原生协议。
-- 此操作改变旧历史的消息结构。排除归档密文可减少这部分输入 token；可读历史、工具输出和
-  附件仍占上下文，封装不会扩大模型窗口，也不能保证解决所有 `context_length_exceeded`。
-- 旧版两种说明格式（包括按 100／95 轮生成的封装）继续被识别并展开，避免嵌套 JSON。
-  即使轮数未超限或预算未知，也会清理其中已归档的 reasoning 密文。无法识别或解析的
-  容器保持原样；本地会话记录与调用方输入对象保持不变。
-
-**升级方式：** 更新插件并让 Magpie 重新加载。默认 `historyPacking: true` 即可生效，
-无须迁移会话或调整客户端的窗口、压缩阈值。`historyPacking: false` 会同时关闭
-历史合并、预设提前封装及旧归档清理。
+- 此操作改变旧历史的消息结构，不减少其 token 占用，也不提高模型上下文窗口。
+- 旧版按 100／95 轮生成的封装也会继续合并，展开原有历史并保留原文，避免嵌套 JSON。
 
 2026-11-21 20:45（北京时间），旧版按 100／95 轮规则将 101 轮历史发送为 96 条 user 消息，
 实测返回 HTTP 200、`completed`；模型能读回第一条旧消息的原文标记，
@@ -527,48 +602,36 @@ Magpie 三项的响应头及对应的用量记录均确认服务商为 `xingchi`
 项目标识、早期纠正后的数值、旧工具测试结果、近期工具结果和最新待办，且没有重新调用
 已完成的工具。这是有限场景的语义验证，封装仍会改变旧历史的消息结构。
 
-开发者可运行定向回归：
-
-```bash
-bun test tests/history-reasoning.test.mjs tests/history-reasoning-loader.test.mjs test/history.test.mjs test/adaptive-history.test.mjs test/stream-limits.test.mjs
-```
-
-显式真实接口探针位于 `probes/history-reasoning.mjs`。设置 `XINGCHI_API_KEY` 后运行
-`bun probes/history-reasoning.mjs`；可用 `XINGCHI_MODEL` 指定模型（默认 `gpt-6.1-sol`）。
-它生成合成历史，最多执行 4 次请求，每次超时 60 秒、输出上限 512 token，比较修复前后
-输入 usage，并检查旧信息找回、原生推理与工具续跑、流式完成。请求会消耗账号额度，
-输出包含用量与结果状态，密钥及原生推理密文不会写入报告。
-
 可在下文的 Magpie 插件选项中把 `historyPacking` 改为 `false`，关闭历史合并。
 关闭后或遇到无法安全合并的历史时，若上游仍报轮次超限，按提示新建会话。
 
-#### 插件选项
+#### Codex 自动续接（可选）
 
-打开 **插件 → 已安装 → 星驰 Xingchi → 选项**。如果有多份星驰插件，选 Magpie 正在使用的那份；
+打开 **插件 → 已安装 → Xingchi / ChatflowsAI / OmniAI → 选项**。如果有多份本插件，选 Magpie 正在使用的那份；
 使用下方钩子时，脚本也应来自同一份以本地绝对路径登记的插件。
 
 | 选项 | 默认值 | 用途 |
 | --- | --- | --- |
-| `userAgent` | 未设置 | 指定上游客户端 UA。支持 UA 预设名或完整字符串；留空时保留识别到的 Codex / OpenCode UA，其他 UA 回退到 `opencode/2.5.0`。 |
-| `historyPacking` | `true` | 合并较早的可读历史，排除文本归档中的不透明推理密文；无需 Codex 钩子。 |
-| `presetTurnLimits` | `true` | 缺少模型回复预算时，按 100 个模型条目做预算，达到上限才封装；需要开启 `historyPacking`。 |
-| `repackQuantum` | `15` | 归档边界的对齐粒度（模型条目）。粒度越大，同一个归档能撑更多轮、前缀缓存命中更久，代价是每次封存归档得更多。实际上限为「预算的 1/4」，小预算会自动缩小。 |
+| `historyPacking` | `true` | 在原会话内合并较早的原文；无需 Codex 钩子。 |
+| `presetTurnLimits` | `true` | 使用站点已知的模型轮数上限提前压缩（星驰 100、OmniAI 100、KEY RUO 105，归档按 `repackQuantum` 对齐留余量）。设为 `false` 后只按上游报错动态学习。 |
+| `repackQuantum` | `15` | 归档边界对齐粒度（模型条目）。粒度越大同一归档撑得越久、前缀缓存命中更久；实际上限为预算的 1/4。 |
+| `routeAwayLongSessions` | `true` | 路由区分：限轮数供应商上打包后仍超预算、或关打包撞限时，零输出 502 让路由组换不限轮数成员。设为 `false` 后恢复原样透传轮次错误。仅影响启用轮次限制的供应商。 |
+| `upstreamRecovery` | `false` | 上游故障有界恢复（仅同源 GPT POST /responses 且未交付输出前重试临时错误/loop/连接级失败；默认仅 loop 与连接级失败各补一次）。设为 `true` 时临时错误最多再试两次、总退避 ≤15 秒。 |
+| `toolProbe` / `probeToolCapabilities` | `false` | 主动工具能力探测。默认关闭，不会为探测额外发请求；真实请求遇到“只支持 Chat Completions”会记录并沿用。设为 `true` 时对符合条件分组主动探测（跳过专属余额与倍率>1 分组）。 |
+| `bufferChatflowsStream` | `true` | ChatflowsAI 先读完整个回复再交给 magpie；星驰只对 max 推理档这样做。上游 200 后中断时保持零输出并返回可切换错误；代价是首字延迟到整段完成。关闭后全部恢复边读边转发，但已输出的中断无法再换供应商。 |
 | `codexAutoHandoff` | `false` | 通过下方的 Codex 钩子自动创建续接会话。 |
 | `codexAutoOpen` | `true` | 交接完成后在 Codex 桌面端打开新会话；仅在自动续接开启时作用。 |
-| `autoProvisionKeys` | `false` | 允许登录时创建/改绑 API key，并为没有 key 的分组建 key。会修改星驰面板；默认关闭。 |
-| `probeToolCapabilities` | `false` | 同步模型时主动探测工具能力，可能产生费用。关闭时仍读取普通请求中已确认的工具限制。 |
 
 如果选项显示为 JSON 编辑框，修改对应的 `true` / `false` 后点击 **保存**，其余字段保持原样。
 只用原文封装时，将 `codexAutoHandoff` 设为 `false`，自动创建和跳转都会停止；
 想自动创建但不跳转时，将 `codexAutoOpen` 设为 `false`。
 如果通过命令行修改了选项，而 Magpie 界面仍显示旧值，请先刷新插件页再查看，避免把旧值重新保存。
 
-#### Codex 自动续接（可选）
-
 1. 确认本机能运行 `node` 和支持 `app-server`、`Stop` 钩子的 `codex`。
 2. 将 [示例](examples/codex-handoff.hooks.json) 的 `Stop` 条目合并进 Codex 的 `hooks.json`
    （默认 `~/.codex/hooks.json`），保留已有钩子，并把脚本路径改成实际的绝对路径。示例的 `--all-projects`
-   覆盖所有通过 Magpie 使用 `xingchi/` 模型的本机 Codex 会话，包括其他项目和 Git worktree。
+   覆盖所有通过 Magpie 使用 `xingchi/`、`chatflowsai/`、`omniai/`、`apifuli/`、`apikey-casa/`、`qingxiang/`、`openminds/`、`agi/`、`keyruo/` 或 `jarvisai/` 模型的本机 Codex 会话，
+   包括其他项目和 Git worktree。
    如需限制在单个目录，把 `--all-projects` 换成该目录的绝对路径。重新打开 Codex，并在钩子管理界面审核此命令。
 3. 在 Magpie 中保存 `codexAutoHandoff: true`。示例中的 `magpie` 模式会在每次运行时读取插件的已保存选项，
    之后把它改回 `false` 即可停止续接，无需删除钩子。用非默认 Magpie 数据目录时，
@@ -581,7 +644,7 @@ bun test tests/history-reasoning.test.mjs tests/history-reasoning-loader.test.mj
 至少为 2，避免交接自身的第一轮再次触发交接；上限为 1 时不自动续接。
 例如上限为 20 时，达到 15 回合后，在回复结束时创建一个新的
 Codex 会话，沿用当前会话的工作目录和 Magpie 模型路由，发出一条带交接资料的消息。新会话以只读权限启动，
-交接回复只整理状态并等待下一条用户指令。交接完成后，标题会设为 `星驰续接 · YYYY-MM-DD HH:mm:ss`
+交接回复只整理状态并等待下一条用户指令。交接完成后，标题会设为 `网关续接 · YYYY-MM-DD HH:mm:ss`
 （北京时间），脚本会请求 Codex 桌面端打开新会话。若只想创建，可关闭 `codexAutoOpen`，或在钩子命令末尾加 `--no-open`。
 没有桌面端或打不开时，仍可执行提示中的 `codex resume <会话ID>`。需要编辑文件时，在新会话中选择相应权限。
 
@@ -593,8 +656,8 @@ Codex 会话，沿用当前会话的工作目录和 Magpie 模型路由，发出
 
 ### 3. 每日签到
 
-见上面的「每日签到」一节。签到接口不在网关的 `/v1` 下，而在面板的 `/api/v1`
-下，用网页登录的 JWT 鉴权。
+见上面的「每日签到」一节。星驰的签到接口在面板的 `/api/v1` 下；ChatflowsAI 与
+OmniAI 在自定义签到页的 `/api/checkin` 下。两者都用网页登录的 JWT 鉴权。
 
 ### 4. 按模型的上游通道（能力实测，不写死）
 
@@ -608,37 +671,33 @@ Codex 会话，沿用当前会话的工作目录和 Magpie 模型路由，发出
   同一个 `gpt-6.1-sol`：某天带工具被拒（`requires Responses for tool calls;
   this account only supports Chat Completions`），另一天又正常。
 
-**默认不发额外探测请求。** 普通 Responses 请求带有函数或自定义工具时，如果网关在输出前
-通过 JSON 错误或 SSE 失败事件明确拒绝工具调用，插件会记住这次拒绝。当前错误原样返回，
-不会为了测试工具能力重发请求。助手正文里引用的报错、单个 `tool_choice` 参数错误、限流和
-账号池缺少模型，都不能证明通道不支持工具。
-
-下次刷新模型清单时，插件将该模型的 `tool_call` 和 `capabilities.toolcall` 设为 `false`，
-并加上「曾拒绝工具调用」标签。标签是近期记录，插件不会擅自删除请求中的工具或切换模型。
-
-开启 `probeToolCapabilities: true` 后，刷新模型清单还会发带 `tool_choice` 的强制调用请求，
-**可能产生费用**。每次刷新最多 4 个并发，跳过 Claude 和已知的专属余额或倍率大于 1 的分组。
+插件**默认不发送任何工具探测请求**：模型一律先按支持工具处理（`tool_call: true`）。
+真实请求如果被上游明确拒绝（`only supports Chat Completions` 等），插件会把这个模型的
+工具能力记为 `false` 并写入缓存，下一次刷新模型清单时生效，不会为了探测额外消耗额度。
+需要主动测量时，可以设置插件选项 `toolProbe: true`：对每个模型发一个带 `tools` 且
+`tool_choice` 强制调用的小请求，按网关的回答分类：
 
 | 网关回答 | 判定 |
 | --- | --- |
-| 主动探测成功 | 支持工具 |
+| 2xx | 支持工具 |
 | 明确说不支持工具（`only supports Chat Completions` 等） | 不支持，`tool_call: false` |
-| 主动探测遇到限流 / 5xx / 模型不在池子里 / 网络问题 | 保留原值，冷却 30 分钟，之后刷新时才可再次探测 |
+| 限流 / 5xx / 模型不在池子里 / 网络问题 | **没测出来**，保留原值，不当成不支持 |
 
-探测用 `tool_choice` 强制调用：只带 `tools` 而不强制时，模型可以走纯文本回答，
+主动探测用 `tool_choice` 强制调用：只带 `tools` 而不强制时，模型可以走纯文本回答，
 网关的通道检查就不会触发（实测 `tool_choice: none` 在不支持工具的通道上也通过，
 会误判成支持）。
 
-明确的结果缓存 6 小时。冷却期间，普通请求收到的明确拒绝仍能更新记录。
-Magpie 配置目录下的 `xingchi-tool-probes.json` 只保存网关、实际分组 key 和模型 ID 的组合哈希、
-时间及结果，不保存 key 原文、对话或报错正文。同名模型只对清单选中的分组读取或探测能力。
+探测/学习结果按（网关, key, 模型）缓存 6 小时，没测出来的结果缓存 30 分钟，最多 4 个并发。
+缓存同时写入 Magpie 配置目录的 `magpie-tool-probes.json`（key 只存 SHA-256 组合哈希），
+Magpie 或插件重启后继续复用；同名模型在不同分组中使用各自的 key 分别记录。
 
 ### 5. 其他已验证事实
 
-- 工具调用：Responses 使用 `function_call` / `function_call_output`，支持 `strict: true`。
-- 推理：Responses 的 `reasoning.effort` 接受
+- 工具调用：Responses 的 `function_call` / `function_call_output` 与 chat 的
+  `tool_calls` / `tool` 角色都正常；`strict: true` 也被接受。
+- 推理：`reasoning.effort`（Responses）与 `reasoning_effort`（chat）接受
   `minimal / low / medium / high / xhigh / max`。
-- 流式：Responses 返回标准 `response.*` SSE 事件。
+- 流式：Responses 返回标准 `response.*` SSE 事件；chat 返回标准 `chat.completion.chunk`。
 - 限流：`Upstream rate limit exceeded`、`Service temporarily unavailable`
   是上游账号的配额与抖动，与协议无关；换个模型或过一会儿就好。
 - 上下文：实测 gpt-5.6 接受 600k+ token 的输入（网关不截断）。
@@ -654,8 +713,7 @@ Magpie 配置目录下的 `xingchi-tool-probes.json` 只保存网关、实际分
 所以「同时显示全部渠道」的做法是：
 
 1. 插件读面板的分组清单（`/api/v1/groups/available`），并查完现有 key 的所有分页。
-   刷新模型只复用已有 key，不在面板创建或改绑。只有浏览器或网页令牌登录时才补缺失的分组 key；
-   列表读取不完整时不会补建。新增渠道没有 key 时，需要重新登录或在面板手动配置；
+   登录与刷新模型都只复用已有 key，不在面板创建或改绑。新增分组没有 key 时，需要在面板手动创建并分配后重新刷新；
 2. 每个分组的模型清单都用**那把 key** 去问网关；
 3. 模型 ID 保持上游原名，不加分组后缀。同名模型只显示一条：优先有余额的分组，
    同等条件下优先账号的主分组。显示名保留所选分组的倍率。
@@ -666,32 +724,39 @@ Magpie 配置目录下的 `xingchi-tool-probes.json` 只保存网关、实际分
 dedicated`），账号没有那笔余额时列出来也是 503，所以名字后面会加「（余额不足）」，
 渠道仍然列出来（你能看到有哪些渠道），但别去选它。
 
-分组信息缓存在插件旁边的 `xingchi-groups.json`：只有 API key 的账号没有面板会话，
-读这份缓存才能标出倍率。
+分组信息缓存在 Magpie 配置目录中：星驰默认地址保留 `xingchi-groups.json`，其他站点或自定义
+地址使用带网关／面板地址哈希的文件名。只有 API key 的账号没有面板会话，读取对应站点缓存标出倍率。
 
 ## 模型
 
 登录后插件拉网关的**实时清单**（`/v1/models`），只列出这个账号池现在真能用的文本模型；
 图片模型（`gpt-image-*`）过滤掉。
 
-静态模型的上下文和最大输出参考 [`models.dev/api.json`](https://models.dev/api.json)。
-`gpt-5.6-*`、`gpt-6-sol/luna/astra`、`gpt-6.1-*`、`gpt-6.3-astra`、`gpt-5.5`、`gpt-5.4` 为 1050000/128000；
+**全部 16 个静态兜底模型**的上下文/输出值已按上游目录 [`models.dev/api.json`](https://models.dev/api.json)（2026-11-20）同步。
+`gpt-5.6-*`、`gpt-6-sol/luna/astra`、`gpt-6.1-*`、`gpt-5.5`、`gpt-5.4` 为 1050000/128000；
 `gpt-6` 沿用 `gpt-6-astra` 别名规格；`gpt-5.4-mini` 与 `gpt-5.2` 为 400000/128000；
 `gpt-5.3-codex-spark` 为 128000/32000。`codex-auto-review` 无上游目录条目，保留 128000/32768 兜底。
 
 **GPT-6.1 Sol 总上下文为 1050000 tokens，最大输出为 128000。**输出额度包含在总窗口中。
 星驰这把 Key 的模型专属 Codex 清单另报 `context_window: 500000`、`max_context_window: 872000`；
-普通 `/v1/models` 不返回该信息。插件公布的是模型目录规格，不代表星驰各渠道均已实测支持完整窗口，也不改变上游的会话轮次限制。
-
-星驰的 Codex 模型目录为 `gpt-6.3-astra` 提供 `priority` Fast 服务档。插件将其声明给 Magpie，Codex 的 Fast 开关选中后会发送 `service_tier: "priority"`；星驰标注该档会增加用量。
+普通 `/v1/models` 不返回该信息。客户端配置采用所选的模型 API 窗口，不代表星驰每个上游渠道均已实测支持完整 1050000。
 
 工具能力由实测决定（见「按模型的上游通道」），不写死在清单里。
 
 ## 思考等级与「思考过程」显示
 
-模型清单列出的思考档位通常对应 Responses 请求里的 `reasoning.effort`。
-星驰的 Codex 模型目录为 `gpt-6.3-astra` 列出了 `persistent`（持续思考）；插件按用户要求暴露这一档并原样发送。当前本机分组的实测请求曾返回 `response.failed / invalid_request`，因此目录声明不等于此渠道已验证可用。
-同一 Astra 分组的短请求对照中，`max` 原样发送返回 HTTP 200、`completed`；`ultra` 原样发送返回 HTTP 400。插件保留 `max`，并将 `ultra` 映射到已实测接受的 `max`。这证明接口接受 `max`，不单独证明它与其他档位的实际推理深度差异。
+模型清单里的等级就是 magpie 发给厂商的 `reasoning.effort`：low / medium / high /
+xhigh / max（magpie 还会自己加一个 ultra，它发出去时按 max 处理）。
+
+**max 档位由 `preserveMax` 控制，默认开启：**
+
+| 选项 | 行为 |
+| --- | --- |
+| `preserveMax: true`（默认） | GPT 的 `max` 原样发送，`ultra` 归一为 `max`；只有上游明确返回“不支持/无效的 effort 或 max”时，插件才把这次请求改成 `xhigh` 重试一次 |
+| `preserveMax: false` | 恢复旧行为：GPT 的 `max`/`ultra` 一律发送 `xhigh` |
+
+上游如果只是静默忽略 `max`，不会触发降级重试；需要看实际服务记录或 `tier_served`。
+Claude 的 `max` 始终保留，不受该开关影响。
 
 **思考一定会跑，但「思考过程」不一定显示得出来。** 实测（同一个问题、同一个
 模型、`effort=high`、连发 6 次）：
@@ -731,95 +796,59 @@ dedicated`），账号没有那笔余额时列出来也是 503，所以名字后
 | **每日签到 今日已签到 · 累计 N 次 ↻ 明天 00:00** | 面板的 `/user/checkin` |
 | **余额 X USD** | 顶层的 `balance`，magpie 据此画「余额走势」曲线 |
 
-**关于走势图。** magpie 的规则是：一张卡片**有窗口时，曲线画的是窗口的**，没有窗口
-才画余额的曲线（`noteCardHistory`：`q.Balance != "" && len(q.Windows) == 0`）。
-所以插件把额度窗口的「剩余」做成**正好等于钱包余额**——窗口的
-`limit - amount = 余额`——这样窗口的曲线就是余额走势，而顶层的 `balance`
-另外给出卡片底部的「余额」那一行。
+**网关用量为零时的面板回退。** 部分站点（实测 ChatflowsAI）的网关 `/v1/usage`
+只返回余额，`usage.today` / `usage.total` 全为 0，真实消耗只在面板的
+`/api/v1/usage/dashboard/stats` 里。插件在网关字段为 0 或缺失时并行读取该面板统计
+（旧版本回退 `/api/v1/usage/stats?period=today`），用 `today_actual_cost`、
+`total_actual_cost`、`today_requests`、`today_tokens` 补上「累计消费」和「今日消费」。
+这需要面板令牌，即浏览器登录或网页令牌方式；只有 API key 的账号没有这份面板数据。
 
-窗口的读数由 magpie 记进 `quota-history.json`，读满两次、间隔够久就会画出曲线
-（每读一次只留一个点，间隔太近的会顶掉上一个）。
+**额度查询超时。** 网关 `/v1/usage` 最多等 9 秒，面板统计、面板余额和签到状态并行读取。
+网关超时、断连或返回非 2xx 时，插件改用面板的 `dashboard/stats` 与 `/user/profile` 余额，
+仍然显示「累计消费」「今日消费」和「余额」，不再让整张卡片报 `The operation timed out`。
+只有网关和面板都拿不到数据时才返回错误。
 
-密钥配了额度上限时（面板里的「设置配额上限」），额度窗口改用真的上限，
-显示成「已用 / 上限」。
+**ChatflowsAI 整段缓冲与路由组切换。** Magpie 的路由组只在“还没有任何回复内容发给 agent”
+时切换到下一个成员。ChatflowsAI 偶尔先返回 200、发出部分文本后再中断，此时 Magpie 为
+避免重复输出会拒绝切换。插件默认把 ChatflowsAI 的 Responses 流先读完：正常时一次放出完整
+流，失败时还没有字节流向 magpie，改为返回 502/429 等可切换错误，路由组就能继续问下一个
+供应商。代价是 ChatflowsAI 的首字时间变成整段生成时间；可在插件选项里把
+`bufferChatflowsStream` 设为 `false` 恢复流式。
+
+星驰只对 `reasoning.effort=max` 的请求做同样的整段缓冲：max 档的长回复最容易在正文之后被
+上游 `HTTP/2 stream failed` 或 `response stream timed out` 中断，缓冲后这类失败仍是零输出，
+路由组可以安全换成员；普通档位继续边读边转发，`max` 请求的首字时间变为整段生成时间。
+缓冲失败后的同账号重试只在一定时间内进行（约 90 秒），已经等了几分钟的长请求不再重试，
+避免把等待时间翻倍。此行为只作用于 `/responses` 流，Chat Completions 的 `[DONE]` 流和
+普通 JSON 响应不受影响。
+
+**ChatflowsAI / OmniAI 的「Too many pending requests, please retry later」429。** 这两个站点
+跑的是 Sub2API 网关（已核对 0.2.18 源码），这个 429 的 code 是 `gateway_queue_full`：触发点是
+**某个上游账号的并发等待队列已满**（`openAI.account_wait_queue_full`，默认 `fallback_max_waiting`
+100、sticky 只有 3 个等待名额，每个等待最多 30–45 秒），不是账号额度或本地并发超限——所以即使
+本机同时只跑 1–2 个请求，遇到其他用户把某账号的计划队列占满时，也会在 1 秒左右快速返回 429。
+确认过程：本地 `usage.jsonl` 里 02:42 只有 1–2 个会话在跑，但 4 个 ChatflowsAI 账号在 5 秒内全部
+返回该 429，随后路由组自动切到其他供应商成功（没有一次成为最终失败）。
+
+插件对此做**零输出短退避重试**：仅当响应是 429 且错误文案含 `Too many pending requests` /
+`gateway_queue_full`、且请求尚未输出任何内容时，等待 1.5s / 3s / 5s 后在同一账号重试（最多 3 次，
+合计约 9.5 秒）；三次都满则原样返回 429 交给 Magpie 路由组切下一个供应商或账号。重试期间不写
+工具探测缓存、不改分组、不改请求体，普通 429 限流（如 `Upstream rate limit exceeded`）不走这条
+重试。因 ChatflowsAI 默认整段缓冲，失败仍是零输出，路由组可以安全换成员。
+
+**关于额度与走势图。** 钱包制没有真实额度上限，`余额 + 累计消费` 不是一个站点配额。
+插件不再造一个「已用 / 上限」的假额度窗口：钱包账号只显示「累计消费」和「今日消费」，
+顶层的 `balance` 给出卡片底部的「余额」，magpie 也就用这条余额曲线画走势。
+只有网关真的报了 `quota.limit`（面板里设置了配额上限）时才显示「额度」窗口，
+显示成「已用 / 上限」。这样 ChatflowsAI 不会再出现 430 / 1700 这种被误读成额度的数字。
 
 用了「网页令牌」登录时，账号卡片上还会多一个「每日签到」的窗口，显示今天是否已签、
 累计签到次数。这是 `aside` 窗口，不参与路由决策。
 
-## 排障：请求失败怎么定位
-
-客户端常把上游错误统一包装成一句话（例如 `Upstream request failed`、`自定义模型出现错误`），
-真正的状态码、耗时和原因都被盖掉了。不要按那句文案去猜，先读 Magpie 自己的记录：
-
-```sh
-magpie usage --csv --provider xingchi --last 2h
-```
-
-看这几列：`time`、`model`、`http_status`、`duration_ms`、`first_response_ms`、
-`prompt_tokens`、`cache_read_tokens`、`provider_account`、`outcome`、`error_message`。
-
-| `outcome` / 现象 | 含义 | 处理 |
-| --- | --- | --- |
-| `OK` | 正常 | — |
-| `UPSTREAM_REQUEST_FAILED` + `first_response_ms` 很大 | 上游在出首字节前就挂了（常是 503），本轮不计费 | 打开 `upstreamRecovery`（见下）；频繁出现说明上游拥塞，换账号或分组 |
-| `CONNECTION_RESET`、`CLIENT_DISCONNECTED` | 连接被重置 / 客户端自己断开 | v0.5.3 起连接级失败会在响应头之前自动重发一次；客户端断开不重发 |
-| `400` + `chat_completions_disabled` | 请求到达了星驰已停用的 Chat 接口，不能据此判定密钥无效 | [核对入口和协议](#2-responses-协议)。经 Magpie 时用 `magpie model apis xingchi` 检查；若只有 Responses 一个接口，保留 `auto` 即可 |
-| `403` + `insufficient dedicated balance for this group` | 该分组专属额度为 0 | 不是客户端问题，充值或换分组 |
-| `403` + `仅支持最新交互式官方编程客户端` | 客户端身份或交互模式被拒 | 所有 `gpt-*` 与 `codex-*` 请求使用当前 Codex CLI UA；明确提示无头或账号环境时，仍需满足星驰的客户端限制 |
-| `404 MODEL_NOT_SUPPORTED_BY_GROUP`、`502 ACCOUNT_MODEL_UNAVAILABLE` | 清单里有、你这个分组不提供该模型 | 换有该模型的分组，或用别的模型 |
-| 记录里**查不到**这一笔 | 请求没到 Magpie | 问题在客户端或它的网络层 |
-
-**「网页抓取失败」多半不是抓取问题。** 工具结果里已经有正文/摘要，紧接着才报错的，
-错误发生在随后的模型请求上；`prompt_tokens = 0` 就说明上游还没开始生成。
-只有工具结果本身是验证页、空内容或 4xx 时，才需要怀疑站点校验：
-APS、部分期刊和新闻站点会拦自动抓取，这类无法通过配置绕过，让模型换来源或人工贴内容即可。
-
-### 上游恢复（默认关闭）
-
-插件对可重试的上游故障有**有界**重试：最多补 2 次，退避 2 秒、5 秒，累计不超过 15 秒；
-额度、鉴权、内容过滤、轮次/上下文超限这类永久错误一律不重试，也不会为恢复而改写对话内容。
-默认关闭，需要时打开：
-
-```sh
-magpie plugin options magpie-plugin-xingchi   # 先看现有选项，别覆盖掉
-# 把 "upstreamRecovery": true 合并进原来的 JSON
-```
-
-代价是慢请求可能多等一轮（例如上游 100 秒后才给 503），所以默认不替用户做这个决定。
-
-**例外：上游路由死循环默认就会重试。** 上游偶尔把请求在节点池里转回自己，返回
-`loop detected: request looped back from upstream ext-channel#N`。这种故障换一次节点基本就好，
-所以不需要打开 `upstreamRecovery`：插件会在**尚未向客户端交付任何输出**时立即重发，
-退避 200 毫秒、最多两次，既不占用上面那 15 秒预算，也不会让任务无故中断。
-一旦正文、推理或工具调用已经开始交付，就不再重放。
-
-### 首字节迟迟不来
-
-`upstreamRecovery` 只能在失败**已经返回**之后补救，救不了「上游一直不吐字」。这类停顿
-交给 magpie 自己换账号更快（插件不控制账号选择）：
-
-```sh
-magpie provider first-token xingchi 30    # 30 秒没出首字节就换下一个账号/密钥
-magpie provider first-token xingchi       # 看当前值；off 表示一直等
-```
-
-配合 `upstreamRecovery` 一起用覆盖两种情形：**不出字**（首字节超时换账号）与
-**出错误**（5xx 有界重试）。
-
-### 确认缓存是否真的生效
-
-同一会话连续几轮的 `cache_read_tokens` 应该**随上下文增长**，而不是固定不变或恒为 0：
-
-| 现象 | 说明 |
-| --- | --- |
-| 第一轮为 0，随后几轮明显大于 0 | 正常，前缀缓存命中 |
-| 每 5 条模型轮次出现一次 0，之后恢复 | 正常，归档边界对齐点的封存代价（见「会话轮次限制」） |
-| 长期固定在一个值（例如只等于系统提示+工具定义） | 前缀在归档开头之前就变了，检查 `instructions`/工具定义是否每轮都在变 |
-| 多笔之间 0 与非 0 交替，且 `provider_account` 不同 | 账号轮换导致跨账号缓存未命中 |
-
 ## 自行测试
 
 ```sh
-bun test                                        # 离线：协议、动态上限、历史合并、流式错误、续接、认证、签到及冒烟判定
-XINGCHI_API_KEY=sk-… bun run scripts/smoke.mjs   # 打真实网关
+bun test                                             # 离线：协议、动态上限、历史合并、流式错误、多站点隔离、续接、认证、签到及冒烟判定
+MAGPIE_API_KEY=sk-… bun run scripts/smoke.mjs        # 打真实网关，默认星驰
+MAGPIE_API_KEY=sk-… bun run scripts/smoke.mjs omniai # 指定站点：xingchi / chatflowsai / omniai
 ```

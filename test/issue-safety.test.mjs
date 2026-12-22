@@ -14,7 +14,7 @@ async function withFetch(fetch, run) {
   try { await run() } finally { globalThis.fetch = original }
 }
 
-test("网页令牌登录默认只复用已有 key，不创建或改绑 key", async () => {
+test("网页令牌登录必须填写手动创建的 key", async () => {
   const writes = []
   const plugin = await XingchiPlugin({}, {})
   const method = plugin.auth.methods.find(item => item.label.startsWith("Xingchi 网页令牌"))
@@ -33,13 +33,13 @@ test("网页令牌登录默认只复用已有 key，不创建或改绑 key", asy
   }, async () => {
     const result = await method.authorize({ accessToken: "jwt" })
     expect(result.type).toBe("failed")
-    expect(result.error).toContain("已绑定分组的 API key")
+    expect(result.error).toContain("缺少 API key")
     expect(writes).toEqual([])
   })
 })
 
-test("显式启用 key provisioning 时才创建缺少的分组 key", async () => {
-  const created = []
+test("旧的 autoProvisionKeys 选项也不能创建 key", async () => {
+  const writes = []
   const plugin = await XingchiPlugin({}, { autoProvisionKeys: true })
   const method = plugin.auth.methods.find(item => item.label.startsWith("Xingchi 网页令牌"))
   await withFetch(async (url, init = {}) => {
@@ -47,18 +47,19 @@ test("显式启用 key provisioning 时才创建缺少的分组 key", async () =
     if (path.endsWith("/auth/me")) return response({ email: "provision@example.test" })
     if (path.endsWith("/groups/available")) return response([{ id: 3 }, { id: 4 }])
     if (path.endsWith("/keys")) {
-      if (init.method === "POST") {
-        const group = JSON.parse(init.body).group_id
-        created.push(group)
-        return response({ key: `key-${group}`, group_id: group })
+      if (init.method && init.method !== "GET") {
+        writes.push(init.method)
+        return response({ key: "unexpected-key" })
       }
-      return response({ items: created.map(group_id => ({ group_id, status: "active", key: `key-${group_id}` })) })
+      return response({ items: [] })
     }
     throw new Error(`Unexpected request ${path}`)
   }, async () => {
-    const result = await method.authorize({ accessToken: "jwt" })
+    const result = await method.authorize({ accessToken: "jwt", apiKey: "manual-key" })
     expect(result.type).toBe("success")
-    expect(created.sort()).toEqual([3, 4])
+    expect(result.key).toBe("manual-key")
+    expect(result.metadata.groupKeys).toEqual({})
+    expect(writes).toEqual([])
   })
 })
 
@@ -326,69 +327,4 @@ test("web-token method is visibly marked for server and Docker users", async () 
   const method = plugin.auth.methods.find(item => item.label.startsWith("Xingchi 网页令牌"))
   expect(method.label).toContain("服务器/Docker")
   expect(method.label).toContain("无需浏览器")
-})
-
-test("failed checkin never drains lottery tickets", async () => {
-  const plugin = await XingchiPlugin({}, {})
-  const paths = []
-  await withFetch(async (url, init = {}) => {
-    const path = new URL(url).pathname
-    paths.push(`${init.method ?? "GET"} ${path}`)
-    if (path.endsWith("/user/checkin")) {
-      if (!init.method || init.method === "GET") return response({ enabled: true, claimed_today: false, amount: 10 })
-      return Response.json({ code: 1, message: "temporary checkin failure" }, { status: 503 })
-    }
-    throw new Error(`Unexpected request ${path}`)
-  }, async () => {
-    const result = await plugin.auth.checkin(async () => ({ type: "api", key: "key", metadata: { panelToken: "jwt" } }))
-    expect(result.outcome).toBe("failed")
-    expect(paths.some(path => path.includes("/lottery"))).toBe(false)
-  })
-})
-
-test("HTTP 200 checkin business errors do not drain lottery tickets", async () => {
-  const plugin = await XingchiPlugin({}, {})
-  const paths = []
-  await withFetch(async (url, init = {}) => {
-    const path = new URL(url).pathname
-    paths.push(`${init.method ?? "GET"} ${path}`)
-    if (path.endsWith("/user/checkin")) {
-      if (!init.method || init.method === "GET") return response({ enabled: true, claimed_today: false, amount: 10 })
-      return Response.json({ code: 1, message: "business failure" }, { status: 200 })
-    }
-    throw new Error(`Unexpected request ${path}`)
-  }, async () => {
-    const result = await plugin.auth.checkin(async () => ({ type: "api", key: "key", metadata: { panelToken: "jwt" } }))
-    expect(result.outcome).toBe("failed")
-    expect(paths.some(path => path.includes("/lottery"))).toBe(false)
-  })
-})
-
-test("lottery is drained only after checkin succeeds and stops after 20 actions", async () => {
-  const plugin = await XingchiPlugin({}, {})
-  const paths = []
-  let tickets = 25
-  await withFetch(async (url, init = {}) => {
-    const path = new URL(url).pathname
-    paths.push(`${init.method ?? "GET"} ${path}`)
-    if (path.endsWith("/user/checkin")) {
-      if (!init.method || init.method === "GET") return response({ enabled: true, claimed_today: false, amount: 10 })
-      return response({ amount: 10, status: { total_count: 1 } })
-    }
-    if (path.endsWith("/lottery")) return response({ enabled: true, available_tickets: tickets, available_blind_boxes: 0 })
-    if (path.endsWith("/lottery/draw")) {
-      tickets--
-      return response({ prize_kind: "balance", prize_amount: 1, available_tickets: tickets })
-    }
-    throw new Error(`Unexpected request ${path}`)
-  }, async () => {
-    const result = await plugin.auth.checkin(async () => ({ type: "api", key: "key", metadata: { panelToken: "jwt" } }))
-    const claim = paths.indexOf("POST /api/v1/user/checkin")
-    const firstLottery = paths.findIndex(path => path === "GET /api/v1/lottery")
-    expect(claim).toBeGreaterThanOrEqual(0)
-    expect(firstLottery).toBeGreaterThan(claim)
-    expect(paths.filter(path => path.endsWith("/lottery/draw")).length).toBe(20)
-    expect(tickets).toBe(5)
-    expect(result.message).toContain("签到后清票：抽奖 20 次")
-  })
 })

@@ -1,16 +1,20 @@
 {
   "name": "magpie-plugin-xingchi",
-  "version": "0.5.4",
-  "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关，支持浏览器登录、每日签到与自动抽奖",
+  "version": "0.12.14",
+  "description": "magpie provider plugin: 星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO、JarvisAI 编程网关，支持登录、额度与每日签到",
   "type": "module",
   "main": "./index.mjs",
   "files": [
     "index.mjs",
     "browser.mjs",
+    "sites.mjs",
     "history.mjs",
+    "history-freeze.mjs",
+    "xingchi-lottery.mjs",
     "turn-limits.mjs",
     "stream-limits.mjs",
     "recovery.mjs",
+    "CHANGELOG.md",
     "scripts/codex-handoff.mjs",
     "examples/codex-handoff.hooks.json",
     "README.md",
@@ -22,6 +26,15 @@
     "opencode-plugin",
     "magpie",
     "xingchi",
+    "chatflowsai",
+    "omniai",
+    "apifuli",
+    "apikey-casa",
+    "qingxiang",
+    "openminds",
+    "agi",
+    "keyruo",
+    "jarvisai",
     "provider",
     "checkin",
     "magpie-plugin"
@@ -29,29 +42,31 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/postdare/magpie-plugin-xingchi.git"
+    "url": "git+https://github.com/xiaoyaohanyue/magpie-plugin-xingchi.git"
   },
   "bugs": {
-    "url": "https://github.com/postdare/magpie-plugin-xingchi/issues"
+    "url": "https://github.com/xiaoyaohanyue/magpie-plugin-xingchi/issues"
   },
-  "homepage": "https://github.com/postdare/magpie-plugin-xingchi#readme",
+  "homepage": "https://github.com/xiaoyaohanyue/magpie-plugin-xingchi#readme",
   "magpie": {
-    "icon": "https://raw.githubusercontent.com/postdare/magpie-plugin-xingchi/main/icon.svg",
-    "name": "星驰 Xingchi",
+    "icon": "https://raw.githubusercontent.com/xiaoyaohanyue/magpie-plugin-xingchi/main/icon.svg",
+    "name": "Xingchi / ChatflowsAI / OmniAI / Apifuli / Apikey Casa / 轻享AI / OpenMinds / AGI / KEY RUO / JarvisAI",
     "summary": {
-      "en": "Xingchi (api.xingchiapi.com) OpenAI Responses gateway for coding agents: browser sign-in, multiple accounts and daily check-in.",
-      "zh": "星驰（api.xingchiapi.com）OpenAI Responses 网关：浏览器点击登录、支持多账号、可每日签到。"
+      "en": "Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, 轻享AI, OpenMinds, AGI, KEY RUO and JarvisAI coding gateways: browser sign-in, multiple accounts, quota windows, daily check-in and failover-friendly ChatflowsAI streaming.",
+      "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO 与 JarvisAI 编程网关：浏览器登录、多账号、额度窗口、每日签到，以及 ChatflowsAI 可切换的整段流。"
     },
     "maxConcurrency": 4,
     "options": {
       "historyPacking": true,
       "presetTurnLimits": true,
       "repackQuantum": 15,
+      "routeAwayLongSessions": true,
       "upstreamRecovery": false,
-      "autoProvisionKeys": false,
-      "probeToolCapabilities": false,
+      "preserveMax": true,
+      "bufferChatflowsStream": true,
       "codexAutoHandoff": false,
-      "codexAutoOpen": true
+      "codexAutoOpen": true,
+      "toolProbe": false
     }
   }
 }

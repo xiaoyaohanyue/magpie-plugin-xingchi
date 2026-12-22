@@ -1,11 +1,15 @@
-// magpie / OpenCode provider plugin: 星驰 (api.xingchiapi.com)
+// magpie / OpenCode provider plugin: Xingchi (api.xingchiapi.com)、
+// ChatflowsAI (ai.chatflowsai.com) 与 OmniAI (sub.omniai.cc)
 //
 // 三个网关特性必须在这里处理：
 //
-// 1) UA 客户端白名单：星驰会按 User-Agent 判断编程客户端，并对部分客户端检查最低版本。
-//    当前网关提示要求 OpenCode >= 2.0.0、Codex CLI >= 0.150。Codex 的请求 UA
-//    使用 codex_cli_rs/<版本>，必须保留这个 token，不能回退成旧版 OpenCode。
-//    Bun 默认发 "Bun/x.y.z"，不在名单里，会被 client_not_allowed 拒绝。
+// 1) UA 白名单与客户端身份：网关按 User-Agent 的第一段（"/" 之前）判定客户端，
+//    只放行真实的编程客户端，并会拒绝过期客户端身份：
+//      - 大小写不敏感（OPENCODE/1.0 与 opencode/1.0 都放行）；
+//      - 必须是 "<token>/..." 的形式，单独的 opencode 被拒；
+//      - Bun 默认发 "Bun/x.y.z"，不在名单里，会被 client_not_allowed 拒绝；
+//      - GPT/Codex 模型（gpt-*、codex-*）需要当前 Codex CLI 身份
+//        （codex_cli_rs，>= 0.178.0），不能用旧的通用 UA。
 //    所以每次请求都要显式带一个放行的客户端 token；上游 agent 自带的 UA
 //    若已在名单里就保留，否则换成 UA_PRESETS 里的默认项。
 //
@@ -20,27 +24,24 @@
 //    JWT 鉴权（不是 API key）。面板登录本身被 Cloudflare Turnstile 守着，
 //    无法程序化登录，只能由用户从浏览器里复制令牌过来（见下面的「网页令牌」）。
 
-import { readFile, writeFile, rename, rm, mkdir } from "node:fs/promises"
 import { createHash, randomUUID } from "node:crypto"
-import { setTimeout as delay } from "node:timers/promises"
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { openBrowserSession, browserUnavailableMessage } from "./browser.mjs"
-import { countResponsesModelTurns, packResponsesHistory } from "./history.mjs"
+import { openBrowserSession } from "./browser.mjs"
+import { countResponsesModelTurns, countUserInputs, isPersonalUserInput, packResponsesHistory } from "./history.mjs"
+import { createXingchiLottery } from "./xingchi-lottery.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
-import { inspectStreamTurnLimit } from "./stream-limits.mjs"
+import { bufferStreamResponse, inspectStreamTurnLimit } from "./stream-limits.mjs"
 import {
   hasResponseOutput, isClientRejection, isNonInteractiveClientRejection, isResponsesPost,
-  rejectsToolCalls, recoveryFailure, recoveryKind, recoveryPlan,
-  recoveryRequestAllowed, recoveryTransportFailure, readRecoveryText, waitForRecovery,
+  rejectsToolCalls, recoveryFailure, recoveryKind, recoveryPlan, recoveryRequestAllowed, recoveryTransportFailure,
+  readRecoveryText, waitForRecovery,
 } from "./recovery.mjs"
+import { SITES, resolveSite, siteAccount } from "./sites.mjs"
 
-const PROVIDER = "xingchi"
-const BASE_URL = "https://api.xingchiapi.com/v1"
-// 面板站点（浏览器登录用）
-const PANEL_SITE = "https://xingchiapi.com"
-const PANEL_LOGIN = `${PANEL_SITE}/login`
+const BASE_URL = SITES.xingchi.baseUrl
 
 // 网关放行的客户端 token（UA 的 "<token>/" 位置，实测）。
 const ALLOWED_UA_TOKENS = new Set([
@@ -66,6 +67,7 @@ const ALLOWED_UA_TOKENS = new Set([
 
 // User-Agent 预设使用客户端真实的 token 和版本格式。OpenCode 默认版本须符合
 // 星驰当前要求的 >= 2.0；其余预设可通过 options.userAgent 显式选择。
+// 网关会按具体 UA 字符串拉黑旧版本：opencode/2.4.5 已被拒，2.5.0 可用（上游实测）。
 const UA_PRESETS = {
   opencode: "opencode/2.5.0",
   deepseek: "deepseek-harness/0.4.4",
@@ -194,16 +196,21 @@ function panelUrl(panelBase, path) {
   return `${String(panelBase).replace(/\/+$/, "")}${PANEL_PREFIX}${path}`
 }
 
+// 自定义页面（如 /checkin/）的接口直接挂在站点根下，不带 /api/v1 前缀。
+function panelApiUrl(panelBase, path) {
+  return `${String(panelBase).replace(/\/+$/, "")}${path}`
+}
+
 // 面板响应统一包一层 { code: 0, message: "success", data: {...} }，
 // 错误则是 { code, message, reason? }。这里统一拆成 { status, ok, data, reason, message }。
-async function panelRequest(panelBase, path, options = {}) {
+async function requestPanelUrl(url, options = {}) {
   const { token, method = "GET", body, ua, signal } = options
   const headers = { accept: "application/json" }
   if (token) headers.authorization = `Bearer ${token}`
   if (ua) headers["user-agent"] = ua
   if (body !== undefined) headers["content-type"] = "application/json"
 
-  const res = await fetch(panelUrl(panelBase, path), {
+  const res = await fetch(url, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -233,6 +240,177 @@ async function panelRequest(panelBase, path, options = {}) {
 
 function panelSucceeded({ ok, code }) {
   return ok && (code === undefined || code === 0)
+}
+
+async function panelRequest(panelBase, path, options = {}) {
+  return requestPanelUrl(panelUrl(panelBase, path), options)
+}
+
+async function panelApiRequest(panelBase, path, options = {}) {
+  return requestPanelUrl(panelApiUrl(panelBase, path), options)
+}
+
+// 星驰用面板自带的 /user/checkin；ChatflowsAI/OmniAI 用自定义签到页的
+// /api/checkin 系列；Apifuli/Apikey Casa 用面板里的 /redeem/checkin；
+// 轻享AI 用新版 Sub2API 的 /check-in 系列；OpenMinds 用每日领取页
+// /custom/claim 背后的 /claim/api 系列；JarvisAI 用福利页 /perks/ 背后的
+// /perks/api 系列。
+function checkinMode(site) {
+  const style = site?.checkin?.style
+  return style === "custom" || style === "redeem" || style === "signin" || style === "claim" || style === "perks" ? style : "panel"
+}
+
+// 每个样式的签到状态接口：自定义页面挂在站点根下，其余挂在 /api/v1 下；
+// 兑换签到顺带查当月日历，新版签到、每日领取与福利签到直接读状态。
+function checkinStatusPath(site, mode) {
+  if (mode === "custom" || mode === "signin" || mode === "claim" || mode === "perks") return site.checkin.statusPath
+  if (mode === "redeem") return `${site.checkin.statusPath}?month=${beijingMonth()}&page=1&page_size=1`
+  return "/user/checkin"
+}
+
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
+
+function beijingMonth(now = Date.now()) {
+  return new Date(now + BEIJING_OFFSET_MS).toISOString().slice(0, 7)
+}
+
+// 北京时间下一个 00:00，作为签到重置时间返回。
+function nextBeijingMidnight(now = Date.now()) {
+  const shifted = new Date(now + BEIJING_OFFSET_MS)
+  shifted.setUTCHours(24, 0, 0, 0)
+  return new Date(shifted.getTime() - BEIJING_OFFSET_MS).toISOString()
+}
+
+// OpenMinds 每日领取只在北京时间 23:59 窗口自动执行；manual checkin 不受此限。
+function beijingClock(now = Date.now()) {
+  const shifted = new Date(now + BEIJING_OFFSET_MS)
+  return {
+    day: shifted.toISOString().slice(0, 10),
+    minutes: shifted.getUTCHours() * 60 + shifted.getUTCMinutes(),
+  }
+}
+
+function claimWindowOpen(site, now = Date.now()) {
+  const at = site?.checkin?.claimAtBeijing
+  if (typeof at !== "string") return true
+  const match = /^(\d{1,2}):(\d{2})$/.exec(at.trim())
+  if (!match) return true
+  const target = Number(match[1]) * 60 + Number(match[2])
+  const { minutes } = beijingClock(now)
+  // 23:59 窗口持续到北京日结束（00:00 前），覆盖整点刷新的临界时刻。
+  return minutes >= target
+}
+
+function msUntilClaimWindow(site, now = Date.now()) {
+  const at = site?.checkin?.claimAtBeijing
+  if (typeof at !== "string") return 30 * 60 * 1000
+  const match = /^(\d{1,2}):(\d{2})$/.exec(at.trim())
+  if (!match) return 30 * 60 * 1000
+  const target = Number(match[1]) * 60 + Number(match[2])
+  const { minutes } = beijingClock(now)
+  if (minutes >= target) return 30 * 60 * 1000
+  return Math.max(60_000, (target - minutes) * 60 * 1000)
+}
+
+// Apifuli 的兑换/签到状态：reward 是人民币余额，连续天数在 consecutive_days。
+function redeemCheckinData(state) {
+  const status = state?.data ?? {}
+  const amount = Number(status.reward)
+  const streak = Number(status.consecutive_days)
+  return {
+    status,
+    enabled: status.enabled !== false,
+    checkedIn: status.checked_in === true,
+    amount: Number.isFinite(amount) ? amount : undefined,
+    streak: Number.isFinite(streak) ? streak : undefined,
+    until: typeof status.next_reset_at === "string" && status.next_reset_at
+      ? status.next_reset_at
+      : nextBeijingMidnight(),
+  }
+}
+
+// 新版 Sub2API 的签到状态：checked_in_today / today_reward / current_streak。
+function signinCheckinData(state) {
+  const status = state?.data ?? {}
+  const amount = Number(status.today_reward)
+  const streak = Number(status.current_streak)
+  return {
+    status,
+    enabled: status.enabled !== false,
+    checkedIn: status.checked_in_today === true,
+    amount: Number.isFinite(amount) ? amount : undefined,
+    streak: Number.isFinite(streak) ? streak : undefined,
+    until: nextBeijingMidnight(),
+  }
+}
+
+// 星驰面板签到：claimed_today / amount / total_count。
+function panelCheckinData(state) {
+  const status = state?.data ?? {}
+  const amount = Number(status.amount)
+  return {
+    status,
+    enabled: status.enabled !== false,
+    checkedIn: status.claimed_today === true,
+    amount: Number.isFinite(amount) ? amount : undefined,
+  }
+}
+
+// OpenMinds 每日领取状态：GET /claim/api/status 直接返回（无 {code,data} 包装时
+// requestPanelUrl 把整段 JSON 当 data）；字段 claimed_today / available /
+// claimed_amount 与领取页一致。可领判断只看 enabled 且未领取且 available>=0.01。
+function claimCheckinData(state) {
+  const status = state?.data ?? {}
+  const available = Number(status.available)
+  const claimedAmount = Number(status.claimed_amount)
+  const amount = Number(status.target_usd)
+  return {
+    status,
+    enabled: status.enabled !== false,
+    checkedIn: status.claimed_today === true,
+    canClaim: status.enabled !== false && status.claimed_today !== true &&
+      Number.isFinite(available) && available >= 0.01,
+    amount: Number.isFinite(available) && available >= 0.01
+      ? available
+      : Number.isFinite(claimedAmount) && status.claimed_today === true
+        ? claimedAmount
+        : Number.isFinite(amount) ? amount : undefined,
+    until: nextBeijingMidnight(),
+  }
+}
+
+// JarvisAI 福利签到状态：GET /perks/api/status 直接返回整段状态，签到在
+// checkin 子对象里（done/amount/streak）。账号被停用（user.banned）时不当作
+// 已启用活动，手工签到应提示不可用。
+function perksCheckinData(state) {
+  const root = state?.data ?? {}
+  const status = root.checkin && typeof root.checkin === "object" ? root.checkin : root
+  const amount = Number(status.amount)
+  const streak = Number(status.streak)
+  return {
+    status,
+    enabled: status.enabled !== false && root.user?.banned !== true,
+    checkedIn: status.done === true,
+    amount: Number.isFinite(amount) ? amount : undefined,
+    streak: Number.isFinite(streak) ? streak : undefined,
+    until: nextBeijingMidnight(),
+  }
+}
+
+// 自定义签到状态：两站字段不完全相同，按实际返回取值，不写死金额或重置时间。
+function customCheckinData(state) {
+  const status = state?.data ?? {}
+  const amount = Number(status.amount)
+  const streak = Number(status.streak)
+  return {
+    status,
+    enabled: status.enabled !== false,
+    checkedIn: status.checked_in === true,
+    canCheckin: status.can_checkin === true,
+    amount: Number.isFinite(amount) ? amount : undefined,
+    streak: Number.isFinite(streak) ? streak : undefined,
+    until: typeof status.next_reset_at === "string" ? status.next_reset_at : "",
+  }
 }
 
 // 面板的分页返回形状各版本不一样，这里把可能的容器都摊平。
@@ -308,59 +486,36 @@ function isActiveKey(key) {
   return status === "" || status === "active" || status === "enabled"
 }
 
-// 同一插件实例的账号共享面板分组信息。单 key 账号先列模型时可从磁盘读取倍率。
-//
-// 不能放在插件自己旁边：magpie 每秒扫一遍按路径安装的插件目录，文件一动就判定
-// 宿主过期，把正在服务请求的插件宿主杀掉重启——正在传的上游连接因此被重置，
-// 请求报 502（ECONNRESET）。所以落在配置目录（宿主 cwd），那里不受影响。
-const GROUPS_FILE = "xingchi-groups.json"
-
-function groupCacheStore(directory, baseUrl) {
-  const file = baseUrl === BASE_URL ? GROUPS_FILE
-    : `xingchi-groups-${createHash("sha256").update(baseUrl).digest("hex")}.json`
-  return { path: directory ? joinPath(directory, file) : null, legacy: baseUrl === BASE_URL,
-    current: null, lastText: "" }
-}
-
-// 旧版本把缓存写在插件目录里：读它，是为了迁移过来而不是从头再列一遍。
-function legacyGroupsFilePath() {
-  try {
-    return joinPath(dirname(fileURLToPath(import.meta.url)), GROUPS_FILE)
-  } catch {
-    return null
-  }
-}
-
-async function readGroupCache(store) {
-  if (store.current) return store.current
-  for (const p of [store.path, store.legacy && legacyGroupsFilePath()]) {
-    if (!p) continue
-    try {
-      const data = JSON.parse(await readFile(p, "utf8"))
-      if (data && typeof data === "object") return data
-    } catch {
-      // 没有或读不了：试下一个
-    }
-  }
-  return null
-}
-
-async function writeGroupCache(store, data) {
-  store.current = data
-  const { path } = store
-  if (!path) return
-  let text
-  try {
-    text = JSON.stringify(data)
-  } catch {
-    return
-  }
-  if (text === store.lastText) return
-  try {
-    await writeFile(path, text, "utf8")
-    store.lastText = text
-  } catch {
-    // 写不了也不影响列模型
+// 分组缓存按网关和面板隔离，写在宿主配置目录，避免触发插件热重载。
+function createGroupStore(directory, baseUrl, panelBase) {
+  const legacy = baseUrl === BASE_URL && panelBase === panelBaseFrom(BASE_URL)
+  const suffix = createHash("sha256").update(`${baseUrl}\n${panelBase}`).digest("hex").slice(0, 24)
+  const filename = legacy ? "xingchi-groups.json" : `xingchi-groups-${suffix}.json`
+  const path = directory ? joinPath(directory, filename) : null
+  let lastText = ""
+  return {
+    async read() {
+      const oldPath = legacy ? joinPath(dirname(fileURLToPath(import.meta.url)), filename) : null
+      for (const p of [path, oldPath]) {
+        if (!p) continue
+        try {
+          const data = JSON.parse(await readFile(p, "utf8"))
+          if (data && typeof data === "object") return data
+        } catch {}
+      }
+      return null
+    },
+    async write(data) {
+      if (!path) return
+      try {
+        const text = JSON.stringify(data)
+        if (text === lastText) return
+        await writeFile(path, text, "utf8")
+        lastText = text
+      } catch {
+        // 缓存写入失败不影响列模型。
+      }
+    },
   }
 }
 
@@ -432,36 +587,9 @@ async function listPanelKeys(panelBase, token, ua) {
   }
 }
 
-// 同一进程内让登录的「读完再写」串行；按面板隔离，不依赖会变化的 JWT。
-const panelKeyWrites = new Map()
-async function withPanelKeyWrite(panelBase, run) {
-  const scope = panelUrl(panelBase, "/keys")
-  const previous = panelKeyWrites.get(scope) ?? Promise.resolve()
-  const current = previous.catch(() => {}).then(run)
-  panelKeyWrites.set(scope, current)
-  try {
-    return await current
-  } finally {
-    if (panelKeyWrites.get(scope) === current) panelKeyWrites.delete(scope)
-  }
-}
-
-async function createPanelKey(panelBase, token, ua, name, groupId) {
-  try {
-    const res = await panelRequest(panelBase, "/keys", {
-      method: "POST",
-      token,
-      ua,
-      body: { name, group_id: groupId },
-    })
-    if (panelSucceeded(res) && typeof res.data?.key === "string") return res.data.key
-  } catch {
-    // 结果不确定，不能重发创建请求。
-  }
-  return ""
-}
-
-async function collectGroupKeys(panelBase, token, ua, primaryKey, provision = false) {
+// 只读取用户已经创建并分配到分组的 key。provision 参数保留是为了兼容
+// 旧版内部调用，但无论传入什么值都不会创建或改绑 key。
+async function collectGroupKeys(panelBase, token, ua, primaryKey, _provision = false) {
   const groups = await listGroups(panelBase, token, ua)
   const groupKeys = {}
   const keyGroups = Object.create(null)
@@ -471,11 +599,7 @@ async function collectGroupKeys(panelBase, token, ua, primaryKey, provision = fa
     const active = keys.filter((item) => Number(item.group_id) === g.id && isActiveKey(item))
     const existing = active.find((item) => item.key && item.key === primaryKey) ??
       active.find((item) => typeof item.key === "string" && item.key)
-    let key = existing?.key
-    if (!key && provision && !active.length) {
-      key = await createPanelKey(panelBase, token, ua, `magpie-g${g.id}`, g.id)
-      if (!key) provision = false
-    }
+    const key = existing?.key
     if (key) {
       groupKeys[g.id] = key
       keyGroups[key] = g.id
@@ -485,7 +609,7 @@ async function collectGroupKeys(panelBase, token, ua, primaryKey, provision = fa
 }
 
 function ensureGroupKeys(panelBase, token, ua, primaryKey, provision = false) {
-  return withPanelKeyWrite(panelBase, () => collectGroupKeys(panelBase, token, ua, primaryKey, provision))
+  return collectGroupKeys(panelBase, token, ua, primaryKey, provision)
 }
 
 // 某个 key 能用的模型
@@ -531,11 +655,11 @@ function groupKeysOf(auth) {
 }
 
 // 把每组一把 key 记到账号里，loader 才知道请求该用哪把。
-async function saveGroupKeys(input, auth, groupKeys, primary, modelGroups) {
+async function saveGroupKeys(input, auth, groupKeys, primary, modelGroups, providerId) {
   try {
     const metadata = { ...(auth?.metadata ?? {}), groupKeys, primaryGroup: primary, modelGroups }
     await input?.client?.auth?.set?.({
-      path: { id: PROVIDER },
+      path: { id: providerId },
       body: { ...auth, metadata },
     })
   } catch {
@@ -568,47 +692,15 @@ function stripModelMark(text, raw) {
   }
 }
 
-// 先复用面板已有且已绑定分组的 API key。只有 autoProvisionKeys 显式开启时，
-// 才会改绑插件旧 key 或新建一把带 group_id 的 key。
-//
-//   1. 已有绑好分组的 key —— 直接用；
-//   2. 只有没绑分组的（多半是之前建的）—— 给它补上分组再���
-//   3. 一把都没有 —— 新建一把，并且必须带上 group_id。
-function resolvePanelApiKey(panelBase, token, ua, provision = false) {
-  return withPanelKeyWrite(panelBase, async () => {
-    const list = await listPanelKeys(panelBase, token, ua)
-    if (!list) return ""
-
-    const active = list.filter(isActiveKey)
-    const usable = active.find((item) => Number(item.group_id) > 0 && typeof item.key === "string" && item.key)
-    if (usable) return usable.key
-
-    // Without explicit provisioning consent, only reuse keys the user already assigned.
-    if (!provision) return ""
-
-    const groupId = await resolveGroupId(panelBase, token, ua)
-    if (!groupId || active.some((item) => Number(item.group_id) === groupId)) return ""
-
-    const orphan = active.find((item) => item.group_id == null && item.key && item.name === "magpie")
-    if (orphan) {
-      const id = Number(orphan.id)
-      if (!Number.isSafeInteger(id) || id < 1) return ""
-      try {
-        const updated = await panelRequest(panelBase, `/keys/${id}`, {
-          method: "PUT",
-          token,
-          ua,
-          body: { group_id: groupId },
-        })
-        if (panelSucceeded(updated) && updated.data) return updated.data?.key ?? orphan.key
-      } catch {
-        // 改绑的结果不确定，不再补建。
-      }
-      return ""
-    }
-
-    return createPanelKey(panelBase, token, ua, "magpie", groupId)
-  })
+// 只返回面板里已经存在且已绑定分组的 key。provision 参数保留兼容旧调用，
+// 但永远不会创建、改绑或删除 key；新 key 必须由用户在面板手动创建。
+async function resolvePanelApiKey(panelBase, token, ua, _provision = false) {
+  const list = await listPanelKeys(panelBase, token, ua)
+  if (!list) return ""
+  const usable = list.find((item) =>
+    isActiveKey(item) && Number(item.group_id) > 0 && typeof item.key === "string" && item.key,
+  )
+  return usable?.key ?? ""
 }
 
 // 用户粘贴的令牌可能是裸 token，也可能是浏览器里 copy 出来的 JSON 块。
@@ -719,7 +811,7 @@ function transportFailure(error) {
   const known = recoveryTransportFailure(error)
   if (known) return known
   const text = `${error?.cause?.code ?? ""} ${error?.code ?? ""} ${error?.message ?? ""}`.toLowerCase()
-  if (!TRANSPORT_FAILURE_MARKERS.some((marker) => text.includes(marker))) return undefined
+  if (!TRANSPORT_FAILURE_MARKERS.some(marker => text.includes(marker))) return undefined
   return { code: "upstream_unavailable", message: text.trim().slice(0, 160) }
 }
 
@@ -740,7 +832,10 @@ function itemText(item) {
 }
 
 // 把 Responses 请求体改写成网关能接受的形式。
-function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxModelTurns, repackQuantum } = {}) {
+function normalizeResponsesBody(text, {
+  historyPacking = true, maxTurns, maxModelTurns, preserveMax = false, forceXhigh = false,
+  aggressive = false, userInputOnly = false, repackQuantum,
+} = {}) {
   let body
   try {
     body = JSON.parse(text)
@@ -753,12 +848,18 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
   if (!("input" in body)) return text
 
   // 网关没有 store 链，previous_response_id 一律被拒。
-  // 星驰 GPT Responses 接受 max，但拒绝 ultra；将 ultra 映射到 max。
-  // Claude 支持自己的 effort，不套用 GPT 的降级和摘要规则。
+  if ("previous_response_id" in body) delete body.previous_response_id
+  body.store = false
+
+  // GPT 推理档位：默认保留 max（ultra 归一成 max）；只有显式关闭 preserveMax
+  // 或上游明确拒绝 max 后，才落到 xhigh。Claude 支持自己的 effort，不套用这条规则。
   if (!isClaudeModel(body.model) && body.reasoning && typeof body.reasoning === "object") {
     const effort = String(body.reasoning.effort ?? "").toLowerCase()
     let next = body.reasoning
-    if (effort === "ultra") next = { ...next, effort: "max" }
+    if (effort === "max" || effort === "ultra") {
+      const target = forceXhigh || !preserveMax ? "xhigh" : "max"
+      if (effort !== target) next = { ...next, effort: target }
+    }
     // 明确要一次摘要（上游愿意转发时一定转发）
     if (next.summary === undefined) next = { ...next, summary: "auto" }
     body.reasoning = next
@@ -788,10 +889,19 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
     }
   }
 
-  if ("previous_response_id" in body) delete body.previous_response_id
-  body.store = false
-  if (historyPacking) body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, repackQuantum)
+  if (historyPacking) {
+    body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, repackQuantum)
+  }
   return JSON.stringify(body)
+}
+
+// 上游明确拒绝 max 档位时（而不是静默忽略），才把这次请求降级到 xhigh。
+function rejectsMaxEffort(message) {
+  const text = String(message ?? "")
+  if (!text) return false
+  return /reasoning|effort|thinking|reason/i.test(text) &&
+    /max|maximum|最高/i.test(text) &&
+    /unsupported|not supported|invalid|unknown|unrecognized|unexpected|不支持|无效|未知/i.test(text)
 }
 
 function modelEntry(spec, id, toolCall = true) {
@@ -820,7 +930,7 @@ function fallbackModels(models) {
 
 // magpie 的 models 钩子读的是内部形状：推理能力在 capabilities 里，
 // 发给厂商的模型名在 api.id 里。形状不对，magpie 会当成"这个模型不推理"。
-function wireEntry(entry, { apiId, baseUrl, name, rate, reasoning = true }) {
+function wireEntry(entry, { apiId, name, rate, baseUrl, reasoning = true } = {}) {
   const claude = isClaudeModel(entry.id)
   const out = {
     ...entry,
@@ -839,6 +949,22 @@ function wireEntry(entry, { apiId, baseUrl, name, rate, reasoning = true }) {
   }
   if (typeof rate === "number") out.rate = rate
   return out
+}
+
+// 同时更新配置形状与宿主内部形状，避免工具能力互相矛盾。
+function setToolSupport(entry, supported) {
+  entry.tool_call = supported
+  entry.capabilities.toolcall = supported
+}
+
+function recoveryFailureFromText(text) {
+  const message = String(text ?? "").trim()
+  if (!message) return undefined
+  try {
+    return recoveryFailure(JSON.parse(message), "error")
+  } catch {
+    return { message }
+  }
 }
 
 // 探测一个模型能不能带工具调用。
@@ -1001,7 +1127,7 @@ async function mapWithLimit(items, limit, fn) {
 }
 
 // 换到新的面板会话后，把新令牌写回账号。写不进去也不影响本次签到。
-async function persistPanelSession(input, auth, renewed) {
+async function persistPanelSession(input, auth, renewed, providerId) {
   try {
     const body =
       auth?.type === "oauth"
@@ -1021,27 +1147,28 @@ async function persistPanelSession(input, auth, renewed) {
         : {
             type: "api",
             key: apiKeyOf(auth),
+            ...(auth?.accountId ? { accountId: auth.accountId } : {}),
             metadata: {
               ...(auth?.metadata ?? {}),
               accessToken: renewed.accessToken,
               refreshToken: renewed.refreshToken,
             },
           }
-    await input?.client?.auth?.set?.({ path: { id: PROVIDER }, body })
+    await input?.client?.auth?.set?.({ path: { id: providerId }, body })
   } catch {
     // 忽略
   }
 }
 
 // 浏览器登录：起一个浏览器窗口，用户正常登录，插件用 CDP 取回面板令牌。
-async function browserAuthorize({ panelBase, userAgent, autoProvisionKeys }) {
-  const session = await openBrowserSession(PANEL_LOGIN, {
-    targetPrefix: `${PANEL_SITE}/`,
+async function browserAuthorize({ panelBase, userAgent, loginSite, name, apiKey }) {
+  const session = await openBrowserSession(`${loginSite}/login`, {
+    targetPrefix: `${loginSite}/`,
   })
   return {
     url: "",
     instructions:
-      "在刚打开的浏览器窗口里登录星驰（xingchiapi.com），登录完插件会自动接手。",
+      `在刚打开的浏览器窗口里登录 ${name}（${new URL(loginSite).host}），登录完插件会自动接手。`,
     method: "auto",
     opened: true,
     callback: async () => {
@@ -1051,16 +1178,14 @@ async function browserAuthorize({ panelBase, userAgent, autoProvisionKeys }) {
           return { type: "failed", error: "登录超时了，请重新发起登录" }
         }
         const ua = pickUserAgent(null, userAgent)
-        const key = await resolvePanelApiKey(panelBase, found.accessToken, ua, autoProvisionKeys)
+        const key = String(apiKey ?? "").trim()
         if (!key) {
           return {
             type: "failed",
-            error: autoProvisionKeys
-              ? "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key"
-              : "没有找到已绑定分组的 API key。请先在星驰面板创建并分配 API key，再重新登录；如需插件自动创建/分配 key，请显式启用 autoProvisionKeys（可能会修改面板账号）。",
+            error: "缺少 API key。请先在面板手动创建并分配分组，再重新登录。",
           }
         }
-        const { groupKeys, keyGroups } = await ensureGroupKeys(panelBase, found.accessToken, ua, key, autoProvisionKeys)
+        const { groupKeys, keyGroups } = await ensureGroupKeys(panelBase, found.accessToken, ua, key)
         return {
           type: "success",
           access: key,
@@ -1088,24 +1213,131 @@ async function browserAuthorize({ panelBase, userAgent, autoProvisionKeys }) {
   }
 }
 
-// 面板数据只用于账号卡片展示，不参与路由。
-async function readPanelUsageWindows(input, auth, panelBase, ua, signal = AbortSignal.timeout(3000)) {
+// 面板的账号级用量统计。ChatflowsAI 等站点的网关 /v1/usage 只给余额，
+// usage.today 全为 0；面板的 dashboard/stats 才有真实消耗。
+async function readPanelUsageStats(panelBase, auth, ua, signal = AbortSignal.timeout(3000)) {
   const token = String(panelTokenOf(auth) ?? "").trim()
-  if (!token) return { windows: [], auth }
+  if (!token) return null
+  const read = (path) => panelRequest(panelBase, path, { token, ua, signal }).catch(() => null)
+  let dashboard = true
+  let res = await read("/usage/dashboard/stats")
+  if (!res?.ok) {
+    dashboard = false
+    res = await read("/usage/stats?period=today")
+  }
+  if (!res?.ok) return null
+  const data = res.data ?? {}
+  const num = (value) => {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : undefined
+  }
+  return {
+    todayRequests: num(data.today_requests ?? data.total_requests),
+    todayTokens: num(data.today_tokens ?? data.total_tokens),
+    todayCost: num(data.today_actual_cost ?? data.today_cost ?? data.total_actual_cost ?? data.total_cost),
+    totalCost: dashboard ? num(data.total_actual_cost ?? data.total_cost) : undefined,
+  }
+}
 
-  // 网关用量请求最多 15 秒；面板读取和续期共享 3 秒，给宿主的 20 秒上限留余量。
+const autoCheckinDays = new Map()
+
+// magpie 的每日签到是逐个供应商的开关（settings.json 的 pluginCheckins），
+// 新加的站点默认不在里面。所有带签到的供应商都在额度刷新时顺带补签一次，
+// 按北京日去重，失败 30 分钟后再试；签到失败不影响额度读取。
+async function autoCheckinOnce(input, auth, panelBase, site, providerId, ua, panelSignal) {
+  if (site.autoCheckin !== true || !site.checkin) return
+  const mode = checkinMode(site)
+  const key = apiKeyOf(auth)
+  const token = String(panelTokenOf(auth) ?? "").trim()
+  if (!key || !token) return
+  const day = beijingClock().day
+  const cacheKey = `${site.id}:${key}`
+  const cached = autoCheckinDays.get(cacheKey)
+  if (cached?.day === day && (cached.done || cached.nextAt > Date.now())) return
+  if (cached?.day === day && cached.running) return cached.running
+  // OpenMinds 每日领取只在 23:59 窗口自动执行；窗口外不调领取接口，
+  // 下次额度刷新到窗口开启时再试（手动 auth.checkin 不受此限）。
+  const run = (async () => {
+    let done = false
+    let nextAt = Date.now() + 30 * 60 * 1000
+    try {
+      if (mode === "claim" && !claimWindowOpen(site)) {
+        nextAt = Date.now() + msUntilClaimWindow(site)
+        return
+      }
+      const signal = panelSignal ?? AbortSignal.timeout(5000)
+      const read = (value) => mode === "custom" || mode === "claim" || mode === "perks"
+        ? panelApiRequest(panelBase, site.checkin.statusPath, { token: value, ua, signal })
+        : panelRequest(panelBase, checkinStatusPath(site, mode), { token: value, ua, signal })
+      const state = await read(token)
+      // 401 交给 auth.refresh / readPanelUsageWindows 处理，避免两个
+      // 并发任务拿同一个 refresh_token 各换一次、互相作废。
+      // 404 表示站点没有签到接口，今天不用再试。
+      if (!state.ok) {
+        done = state.status === 404
+        return
+      }
+      const summary = mode === "custom" ? customCheckinData(state)
+        : mode === "claim" ? claimCheckinData(state)
+        : mode === "perks" ? perksCheckinData(state)
+        : mode === "signin" ? signinCheckinData(state)
+          : mode === "redeem" ? redeemCheckinData(state)
+            : panelCheckinData(state)
+      if (!summary.enabled || summary.checkedIn) {
+        done = true
+        return
+      }
+      // 自定义签到页有「可签到时段」，不在时段内先不领，30 分钟后再看。
+      if (mode === "custom" && !summary.canCheckin) return
+      // OpenMinds 余额已满（available<0.01）时不要空领，30 分钟后再看。
+      if (mode === "claim" && !summary.canClaim) return
+      // 星驰的 checkin 预设只有样式，领取地址沿用面板默认路径。
+      const claimPath = site.checkin.claimPath ?? "/user/checkin"
+      const claim = mode === "custom" || mode === "claim" || mode === "perks"
+        ? await panelApiRequest(panelBase, claimPath, { method: "POST", token, ua, signal })
+        : await panelRequest(panelBase, claimPath, { method: "POST", token, ua, signal })
+      done = panelSucceeded(claim) || claim.status === 409 || claim.code === 409 ||
+        claim.reason === "CHECKIN_ALREADY_CLAIMED" ||
+        claim.data?.already_checked_in === true ||
+        /already|已签到|已领取/i.test(String(claim.message ?? claim.reason ?? ""))
+    } catch {
+      // 留给额度刷新下一次重试。
+    } finally {
+      autoCheckinDays.set(cacheKey, { day, done, nextAt, running: null })
+    }
+  })()
+  autoCheckinDays.set(cacheKey, { day, done: false, nextAt: 0, running: run })
+  return run
+}
+
+// 面板数据只用于账号卡片展示，不参与路由。
+async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerId, signal = AbortSignal.timeout(3000)) {
+  const token = String(panelTokenOf(auth) ?? "").trim()
+  if (!token) return { windows: [], balance: undefined, auth }
+
+  // 网关用量请求最多 15 秒；面板读取与续期共享同一 3 秒信号，给宿主的 20 秒上限留余量。
+  const mode = checkinMode(site)
   const read = (path, token) => panelRequest(panelBase, path, { token, ua, signal }).catch(() => null)
+  const readCheckin = (token) => mode === "custom" || mode === "claim" || mode === "perks"
+    ? panelApiRequest(panelBase, site.checkin.statusPath, { token, ua, signal }).catch(() => null)
+    : read(checkinStatusPath(site, mode), token)
   let [checkin, profile] = await Promise.all([
-    read("/user/checkin", token),
+    readCheckin(token),
     read("/user/profile", token),
   ])
+  let effectiveAuth = auth
   if (profile?.status === 401 && !signal.aborted) {
     const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua, signal)
     if (renewed) {
-      await persistPanelSession(input, auth, renewed)
-      auth = renewedPanelAuth(auth, renewed)
+      await persistPanelSession(input, auth, renewed, providerId)
+      effectiveAuth = {
+        ...auth,
+        panelToken: renewed.accessToken,
+        refresh: renewed.refreshToken,
+        metadata: { ...auth?.metadata, panelToken: renewed.accessToken, refreshToken: renewed.refreshToken },
+      }
       const [nextCheckin, nextProfile] = await Promise.all([
-        checkin?.ok ? checkin : read("/user/checkin", renewed.accessToken),
+        checkin?.ok ? checkin : readCheckin(renewed.accessToken),
         read("/user/profile", renewed.accessToken),
       ])
       checkin = nextCheckin
@@ -1115,411 +1347,81 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, signal = AbortS
 
   const windows = []
   if (checkin?.ok) {
-    const status = checkin.data ?? {}
-    if (status.enabled !== false) {
-      const total = typeof status.total_count === "number" ? status.total_count : 0
-      const amount = typeof status.amount === "number" ? status.amount : 0
-      const next = typeof status.next_claim_at === "string" ? status.next_claim_at : ""
-      windows.push({
-        name: "每日签到",
-        display: status.claimed_today === true
-          ? `今日已签到 · 累计 ${total} 次`
-          : `今日可签到 · 奖励 ${amount} 额度`,
-        ...(next ? { resetsAt: next } : {}),
-        aside: true,
-      })
+    if (mode === "custom") {
+      const summary = customCheckinData(checkin)
+      if (summary.enabled) {
+        windows.push({
+          name: "每日签到",
+          display: summary.checkedIn
+            ? `今日已签到${summary.streak !== undefined ? ` · 连续 ${summary.streak} 天` : ""}`
+            : summary.canCheckin
+              ? `今日可签到${summary.amount !== undefined ? ` · 奖励 ${summary.amount} 额度` : ""}`
+              : "今日暂不可签到",
+          ...(summary.until ? { resetsAt: summary.until } : {}),
+          aside: true,
+        })
+      }
+    } else if (mode === "claim") {
+      const summary = claimCheckinData(checkin)
+      if (summary.enabled) {
+        windows.push({
+          name: "每日签到",
+          display: summary.checkedIn
+            ? `今日已领取 · $${summary.amount !== undefined ? summary.amount : 0}`
+            : summary.canClaim
+              ? `今日可领取 · $${summary.amount !== undefined ? summary.amount : 0}（23:59 自动领）`
+              : "余额已满，暂不可领取",
+          resetsAt: summary.until,
+          aside: true,
+        })
+      }
+    } else if (mode === "perks") {
+      const summary = perksCheckinData(checkin)
+      if (summary.enabled) {
+        windows.push({
+          name: "每日签到",
+          display: summary.checkedIn
+            ? `今日已签到${summary.streak !== undefined ? ` · 连续 ${summary.streak} 天` : ""}`
+            : `今日可签到${summary.amount !== undefined ? ` · 奖励 $${summary.amount} 额度` : ""}`,
+          resetsAt: summary.until,
+          aside: true,
+        })
+      }
+    } else if (mode === "redeem" || mode === "signin") {
+      const summary = mode === "signin" ? signinCheckinData(checkin) : redeemCheckinData(checkin)
+      if (summary.enabled) {
+        windows.push({
+          name: "每日签到",
+          display: summary.checkedIn
+            ? `今日已签到${summary.streak !== undefined ? ` · 连续 ${summary.streak} 天` : ""}`
+            : `今日可签到${summary.amount !== undefined ? ` · 奖励 ¥${summary.amount}` : ""}`,
+          resetsAt: summary.until,
+          aside: true,
+        })
+      }
+    } else {
+      const status = checkin.data ?? {}
+      if (status.enabled !== false) {
+        const total = typeof status.total_count === "number" ? status.total_count : 0
+        const amount = typeof status.amount === "number" ? status.amount : 0
+        const next = typeof status.next_claim_at === "string" ? status.next_claim_at : ""
+        windows.push({
+          name: "每日签到",
+          display: status.claimed_today === true
+            ? `今日已签到 · 累计 ${total} 次`
+            : `今日可签到 · 奖励 ${amount} 额度`,
+          ...(next ? { resetsAt: next } : {}),
+          aside: true,
+        })
+      }
     }
   }
   const dedicated = profile?.ok ? Number(profile.data?.dedicated_balance) : NaN
   if (Number.isFinite(dedicated)) {
     windows.push({ name: "专属额度", display: `${dedicated.toFixed(2)} 额度`, aside: true })
   }
-  return { windows, auth }
-}
-
-function renewedPanelAuth(auth, renewed) {
-  return {
-    ...auth,
-    panelToken: renewed.accessToken,
-    refresh: renewed.refreshToken,
-    metadata: { ...auth?.metadata, panelToken: renewed.accessToken, refreshToken: renewed.refreshToken },
-  }
-}
-
-// ---- 转盘抽奖 + 开盲盒 ---------------------------------------------------
-//
-// 面板 API（与签到同一套 JWT 鉴权）：
-//   GET  /api/v1/lottery              -> { enabled, available_tickets, available_blind_boxes,
-//                                          daily_limit, draws_today, remaining_today, reset_at, prizes, recent_draws }
-//   POST /api/v1/lottery/draw         -> { prize_index, prize_kind, prize_label, prize_amount,
-//                                          available_tickets, available_blind_boxes, draws_today, remaining_today }
-//   GET  /api/v1/lottery/blind-box    -> { enabled, available, prizes, wheel_chance, reset_at }
-//   POST /api/v1/lottery/blind-box/open -> { prize_kind, prize_amount, available }
-//
-// 规则：每消耗 500 额度得 1 次抽奖机会，每周一 0 点（北京时间）清零，不抽就浪费；
-// 转盘每次 5% 概率给「盲盒次数+1」。奖品种类 kind：balance（余额）/ dedicated（专属额度）/ blind_box。
-// 错误码：LOTTERY_NO_TICKET / LOTTERY_DAILY_LIMIT / LOTTERY_BUSY / BLIND_BOX_NO_CHANCE。
-//
-// 单步：这一轮最多抽一次（或开一个盒），绝不连着发请求。
-//
-// usage 钩子驱动，每次只做一个动作；间隔由调用方的落盘时间戳控制。
-//
-// 返回本次动作的结果（draws/boxes 是 0 或 1），失败不抛。
-async function stepLottery(panelBase, token, ua, signal = AbortSignal.timeout(3000)) {
-  const out = {
-    enabled: true,
-    statusKnown: false,
-    status: 0,
-    action: "", // "draw" | "box" | ""
-    balance: 0, // 本次抽到的余额
-    blindTicket: 0, // 本次抽到「盲盒次数+1」
-    boxBalance: 0, // 本次开到的余额
-    boxDedicated: 0, // 本次开到的专属额度
-    ticketsLeft: 0, // 动作后还剩多少抽奖次数
-    boxesLeft: 0, // 动作后还剩多少盲盒
-    errors: [],
-  }
-  if (!token) return { ...out, enabled: false }
-
-  const call = async (path, method = "GET") => {
-    try {
-      signal.throwIfAborted()
-      return await panelRequest(panelBase, path, { token, method, ua, signal })
-    } catch (err) {
-      return { ok: false, status: 0, reason: "NETWORK", message: String(err?.message ?? err) }
-    }
-  }
-  // 抽奖/开盒遇到 LOTTERY_BUSY 时退避重试几次；其他错误直接交给调用方判断。
-  const busyRetry = async (fn, tries = 3) => {
-    let last
-    for (let i = 0; i < tries; i++) {
-      last = await fn()
-      if (panelSucceeded(last) || last.reason !== "LOTTERY_BUSY" || i === tries - 1) return last
-      try { await delay(400 * (i + 1), undefined, { signal }) } catch { return last }
-    }
-    return last
-  }
-
-  const status = await call("/lottery")
-  out.status = status.status
-  if (!panelSucceeded(status)) {
-    out.errors.push(status.message ?? `HTTP ${status.status}`)
-    return { ...out, enabled: false }
-  }
-  out.statusKnown = true
-  if (status.data?.enabled === false) return { ...out, enabled: false }
-
-  let tickets = Number(status.data?.available_tickets) || 0
-  let boxes = Number(status.data?.available_blind_boxes) || 0
-  const dailyLimit = Number(status.data?.daily_limit) || 0
-  const drawsToday = Number(status.data?.draws_today) || 0
-  out.ticketsLeft = tickets
-  out.boxesLeft = boxes
-
-  // 优先开盒：盲盒是抽奖附带的，先开掉不占抽奖节奏；没盒可开再抽转盘。
-  // 每轮只做一个动作，间隔交给调用方控制。
-  if (boxes > 0) {
-    const info = await call("/lottery/blind-box")
-    if (!panelSucceeded(info)) {
-      out.status = info.status
-      out.errors.push(info.message ?? `HTTP ${info.status}`)
-      return out
-    }
-    if (info.data?.enabled === false) return out
-    if (typeof info.data?.available === "number") boxes = info.data.available
-    out.boxesLeft = boxes
-    if (boxes > 0) {
-      const open = await busyRetry(() => call("/lottery/blind-box/open", "POST"))
-      out.status = open.status
-      if (panelSucceeded(open)) {
-        out.action = "box"
-        const kind = open.data?.prize_kind
-        const amount = Number(open.data?.prize_amount) || 0
-        if (kind === "dedicated") out.boxDedicated = amount
-        else out.boxBalance = amount
-        out.boxesLeft = typeof open.data?.available === "number" ? open.data.available : Math.max(0, boxes - 1)
-      } else if (open.reason === "BLIND_BOX_NO_CHANCE") {
-        out.boxesLeft = 0
-      } else {
-        out.errors.push(open.message ?? `HTTP ${open.status}`)
-      }
-      return out
-    }
-  }
-
-  if (tickets > 0 && !(dailyLimit > 0 && drawsToday >= dailyLimit)) {
-    const draw = await busyRetry(() => call("/lottery/draw", "POST"))
-    out.status = draw.status
-    if (panelSucceeded(draw)) {
-      out.action = "draw"
-      const kind = draw.data?.prize_kind
-      const amount = Number(draw.data?.prize_amount) || 0
-      if (kind === "blind_box") out.blindTicket = 1
-      else out.balance = amount
-      out.ticketsLeft = typeof draw.data?.available_tickets === "number"
-        ? draw.data.available_tickets
-        : Math.max(0, tickets - 1)
-      out.boxesLeft = typeof draw.data?.available_blind_boxes === "number"
-        ? draw.data.available_blind_boxes
-        : out.boxesLeft
-    } else if (draw.reason === "LOTTERY_NO_TICKET") {
-      out.ticketsLeft = 0
-    } else if (draw.reason !== "LOTTERY_DAILY_LIMIT") {
-      out.errors.push(draw.message ?? `HTTP ${draw.status}`)
-    }
-  }
-  return out
-}
-
-// 签到后清票：重复调用 stepLottery，把已确认存在的票和盲盒清掉。
-// 上限 20 次，和 checkin 脚本的 lottery() 保持一致；失败不抛，返回 null 不打断签到。
-async function drainLottery(panelBase, token, ua, signal = AbortSignal.timeout(8000)) {
-  let draws = 0
-  let boxes = 0
-  for (let i = 0; i < 20; i++) {
-    let step
-    try {
-      step = await stepLottery(panelBase, token, ua, signal)
-    } catch {
-      break
-    }
-    if (!step?.statusKnown || step.errors?.length) break
-    if (step.action === "box") boxes++
-    else if (step.action === "draw") draws++
-    else break
-    if ((Number(step.ticketsLeft) || 0) <= 0 && (Number(step.boxesLeft) || 0) <= 0) break
-  }
-  if (!draws && !boxes) return null
-  return { draws, boxes, message: `签到后清票：抽奖 ${draws} 次，盲盒 ${boxes} 个` }
-}
-
-// 把单步结果拼成一句中文，没有动作时返回空串。
-function lotteryMessage(r) {
-  if (!r || r.enabled === false) return ""
-  if (r.action === "box") {
-    const bal = r.boxBalance > 0 ? `${r.boxBalance} 额度` : ""
-    const ded = r.boxDedicated > 0 ? `${r.boxDedicated} 专属额度` : ""
-    const gain = [bal, ded].filter(Boolean).join(" + ")
-    return `开盲盒${gain ? `得 ${gain}` : ""}`
-  }
-  if (r.action === "draw") {
-    if (r.blindTicket > 0) return "转盘抽到盲盒次数+1"
-    return r.balance > 0 ? `转盘抽到 ${r.balance} 额度` : ""
-  }
-  return ""
-}
-
-// 抽奖节流：同一账号两次动作之间至少间隔 minGapMs。
-//   - LOTTERY_MIN_GAP_MS：因「消费增长、可能有新机会」而抽时的间隔（2 小时）。
-//   - PENDING_MIN_GAP_MS：清已确认存在的剩余票/盒时的间隔（3 分钟，尽快清完）。
-// 时间戳落在 magpie 配置目录的一个小文件里，进程重启也记得上次抽到哪儿，
-// 不会因为重启就同一秒连抽。多账号按 accountKey 分开记。
-const LOTTERY_GATE_FILE = "xingchi-lottery-gate.json"
-const LOTTERY_MIN_GAP_MS = 2 * 60 * 60 * 1000
-const PENDING_MIN_GAP_MS = 3 * 60 * 1000
-const lotteryStores = new Map()
-// 读一次面板抽奖状态，供用量卡片显示。不发动作。
-async function readLotteryWindow(panelBase, token, ua, signal = AbortSignal.timeout(3000)) {
-  if (!token) return null
-  let res
-  try {
-    res = await panelRequest(panelBase, "/lottery", { token, ua, signal })
-  } catch {
-    return null
-  }
-  if (!panelSucceeded(res) || res.data?.enabled === false) return null
-  return lotteryWindow(res.data)
-}
-
-function lotteryWindow(data) {
-  const tickets = Number(data?.available_tickets) || 0
-  const boxes = Number(data?.available_blind_boxes) || 0
-  const resetAt = typeof data?.reset_at === "string" ? data.reset_at : ""
-  const totalTickets = Number(data?.total_tickets) || 0
-  const parts = []
-  if (tickets > 0) parts.push(`可抽 ${tickets} 次`)
-  if (boxes > 0) parts.push(`待开盲盒 ${boxes} 个`)
-  return {
-    name: "转盘抽奖",
-    display: parts.length ? parts.join(" · ") : `本周已抽完（共 ${totalTickets} 次）`,
-    ...(resetAt ? { resetsAt: resetAt } : {}),
-    aside: true,
-  }
-}
-// 由 usage 钩子驱动，但**只在账号真的产生新消费时才抽**，不是定时盯着面板。
-//
-// 星驰的规则是「每消耗 500 额度得 1 次抽奖机会」，机会只会随消费增加。usage
-// 钩子每次带着账号累计消费（spent），跟上次记下的值比较：
-//   - 没涨、也没有待抽/待开的次数 → 使用状态卡片缓存，每 30 分钟最多刷新一次；
-//   - 涨了 → 可能有新机会，才查一次 /lottery 并抽一次；
-//   - 还有待抽次数（上次没抽完 / 抽到盲盒）→ 每次轮询最多清一个，直到清空。
-// 面板的「约 2 分钟后计入」意味着消费后立刻查可能还看不到新票，所以没抽到时
-// 留一轮确认（每轮间隔 2 小时），之后才推进 spent 不再追。
-//
-// 返回要挂到用量卡片的窗口，或 null。
-async function tickLottery(input, auth, panelBase, ua, spent, signal = AbortSignal.timeout(3000)) {
-  if (!panelTokenOf(auth)) return null
-  const store = await readLotteryGate(input?.directory ?? input?.worktree)
-  const key = emailOf(auth) || apiKeyOf(auth) || "default"
-  // 锁住检查、动作和落盘的完整过程，不能只串行化最后的写文件。
-  const previous = store.accounts.get(key) ?? Promise.resolve()
-  const current = previous.catch(() => {}).then(() => runLotteryTick(store, key, input, auth, panelBase, ua, spent, signal))
-  store.accounts.set(key, current)
-  try { return await current } finally {
-    if (store.accounts.get(key) === current) store.accounts.delete(key)
-  }
-}
-
-async function runLotteryTick(store, key, input, auth, panelBase, ua, spent, signal) {
-  let token = String(panelTokenOf(auth) ?? "").trim()
-  if (!token) return null
-
-  const gate = store.entries
-  if (signal.aborted) return gate[key]?.window ?? null
-  const now = Date.now()
-  const entry = gate[key] && typeof gate[key] === "object" ? { ...gate[key] } : {}
-  const lastAt = Number(entry.at) || 0
-  const lastSpent = Number(entry.spent)
-  const spentNow = Number(spent)
-  const pendingTickets = Number(entry.tickets) || 0
-  const pendingBoxes = Number(entry.boxes) || 0
-  const retries = Number(entry.retries) || 0
-
-  const spentGrew = Number.isFinite(spentNow) && (!Number.isFinite(lastSpent) || spentNow > lastSpent + 1e-6)
-  const hasPending = pendingTickets > 0 || pendingBoxes > 0
-
-  // 没有新消费或待办时，只有显示卡片超过 30 分钟才刷新状态（单次 GET）。
-  if (!spentGrew && !hasPending) {
-    const winAt = Number(entry.winAt) || 0
-    if (entry.window && now - winAt < 30 * 60 * 1000) return entry.window
-    let status
-    try { status = await panelRequest(panelBase, "/lottery", { token, ua, signal }) } catch {}
-    const win = status && panelSucceeded(status) && status.data?.enabled !== false ? lotteryWindow(status.data) : null
-    if (win) {
-      entry.tickets = Number(status.data?.available_tickets) || 0
-      entry.boxes = Number(status.data?.available_blind_boxes) || 0
-      if (entry.tickets > 0 || entry.boxes > 0) entry.at = now
-      entry.window = win
-      entry.winAt = now
-      gate[key] = entry
-      await writeLotteryGate(store)
-    }
-    return win ?? entry.window ?? null
-  }
-  // 有原因要动。已确认存在的剩余票/盒是「待办」——尽快清掉，别拖到周一清零；
-  // 只是「消费涨了可能有新机会」才用 2 小时长间隔，避免频繁碰面板。
-  const gap = hasPending ? PENDING_MIN_GAP_MS : LOTTERY_MIN_GAP_MS
-  if (now - lastAt < gap) return entry.window ?? null
-
-  // 动作前保存占位，宿主重载后也不会立即再发一次动作。
-  entry.at = now
-  gate[key] = entry
-  await writeLotteryGate(store)
-  let step
-  try {
-    step = await stepLottery(panelBase, token, ua, signal)
-  } catch {
-    return entry.window ?? null
-  }
-  // 会话过期：拿 refresh_token 换新令牌后重试一次。
-  if (step.status === 401 && !step.action && !signal.aborted) {
-    const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua, signal)
-    if (renewed && !renewed.dead) {
-      await persistPanelSession(input, auth, renewed)
-      token = renewed.accessToken
-      try {
-        step = await stepLottery(panelBase, token, ua, signal)
-      } catch {
-        // 重试也失败：本轮作罢
-      }
-    }
-  }
-
-  // 未知状态不能当作零剩余；动作失败时保留刚读到的待办，不确认消费已处理完。
-  if (!step.statusKnown) return entry.window ?? null
-  if (step.errors.length) {
-    entry.tickets = Number(step.ticketsLeft) || 0
-    entry.boxes = Number(step.boxesLeft) || 0
-    await writeLotteryGate(store)
-    return entry.window ?? null
-  }
-
-  const acted = step.action === "box" || step.action === "draw"
-  const leftTickets = Number(step.ticketsLeft) || 0
-  const leftBoxes = Number(step.boxesLeft) || 0
-
-  entry.at = now
-  entry.tickets = leftTickets
-  entry.boxes = leftBoxes
-
-  // 有新消费但没抽到任何东西、也没剩余次数：多半是这笔消费不计入抽奖
-  // （面板按「本周实际扣除的余额」统计，订阅计费不计入），也可能面板还没计入。
-  // 2 小时间隔下延迟早不是问题，最多再给一轮确认（共 2 次），之后推进 spent 不再追。
-  if (spentGrew && !acted && leftTickets === 0 && leftBoxes === 0 && retries < 1) {
-    entry.retries = retries + 1
-  } else {
-    entry.retries = 0
-    if (Number.isFinite(spentNow)) entry.spent = spentNow
-  }
-
-  const msg = lotteryMessage(step)
-  let win
-  if (msg) {
-    win = { name: "转盘抽奖", display: msg, aside: true }
-  } else if (leftTickets > 0 || leftBoxes > 0) {
-    win = lotteryWindow({ available_tickets: leftTickets, available_blind_boxes: leftBoxes })
-  } else {
-    win = entry.window ?? null
-  }
-  if (win) {
-    entry.window = win
-    entry.winAt = now
-  }
-  gate[key] = entry
-  await writeLotteryGate(store)
-  return win ?? null
-}
-
-// 清掉内存缓存，强制下次从磁盘重读（测试用；运行期不需要）。
-function resetLotteryGateCache() {
-  lotteryStores.clear()
-}
-
-function readLotteryGate(directory) {
-  const path = directory ? joinPath(directory, LOTTERY_GATE_FILE) : null
-  if (!lotteryStores.has(path)) {
-    const loading = (async () => {
-      let entries = {}
-      if (path) {
-        try {
-          const data = JSON.parse(await readFile(path, "utf8"))
-          if (data && typeof data === "object" && !Array.isArray(data)) entries = data
-        } catch {}
-      }
-      return { path, entries, accounts: new Map(), writing: Promise.resolve() }
-    })()
-    // 共享进行中的首次读取，多个账号必须拿到同一个 entries 对象。
-    lotteryStores.set(path, loading)
-  }
-  return lotteryStores.get(path)
-}
-
-async function writeLotteryGate(store) {
-  const path = store.path
-  if (!path) return
-  const text = JSON.stringify(store.entries)
-  store.writing = store.writing.then(async () => {
-    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
-    try {
-      await writeFile(temporary, text, { mode: 0o600 })
-      await rename(temporary, path)
-    } catch {
-      // 保留原文件和内存状态，写盘失败不影响额度展示。
-    } finally {
-      await rm(temporary, { force: true }).catch(() => {})
-    }
-  })
-  await store.writing
+  const balance = profile?.ok ? Number(profile.data?.balance) : NaN
+  return { windows, balance: Number.isFinite(balance) ? balance : undefined, auth: effectiveAuth }
 }
 
 // 三种登录方式下凭据存放的位置不一样，这里统一读出来：
@@ -1542,26 +1444,39 @@ function emailOf(auth) {
   return auth?.accountId ?? auth?.metadata?.email ?? undefined
 }
 
+const xingchiLottery = createXingchiLottery({
+  apiKeyOf,
+  emailOf,
+  panelRequest,
+  panelSucceeded,
+  panelTokenOf,
+  persistPanelSession,
+  refreshPanelSession,
+  refreshTokenOf,
+})
+
 export const _internal = {
   normalizeResponsesBody,
   pickUserAgent,
+  requestUserAgent,
+  requiresCodexClient,
   resolveUserAgent,
   uaToken,
   probeToolSupport,
+  resetProbeCache,
+  beijingClock,
+  claimWindowOpen,
+  msUntilClaimWindow,
   mapWithLimit,
   classifyCheckin,
-  stepLottery,
-  drainLottery,
-  lotteryMessage,
-  tickLottery,
-  readLotteryWindow,
-  resetLotteryGateCache,
   extractList,
   parseTokenInput,
   apiKeyOf,
   panelTokenOf,
   refreshTokenOf,
   emailOf,
+  tickLottery: xingchiLottery.tick,
+  resetLotteryGateCache: xingchiLottery.reset,
   panelBaseFrom,
   panelUrl,
   refreshPanelSession,
@@ -1572,55 +1487,206 @@ export const _internal = {
   stripModelMark,
   listGroups,
   ensureGroupKeys,
-  resetProbeCache,
   ALLOWED_UA_TOKENS,
   UA_PRESETS,
   DEFAULT_UA,
   CODEX_UA,
-  requiresCodexClient,
-  requestUserAgent,
+  hasCurrentCodexUserAgent,
 }
 
-export const XingchiPlugin = async (input, options) => {
-  // magpie 的配置目录：分组缓存放在那里，插件目录不能放（见 GROUPS_FILE 那段）。
+// 只缓冲 Responses 的 SSE。Chat Completions 用 [DONE] 结束，现有扫描器
+// 不把它当终止事件，整段等待会误判成中断。
+function isResponsesStreamRequest(input, fetched) {
+  if (!fetched.ok || !fetched.headers.get("content-type")?.includes("text/event-stream")) return false
+  return /\/responses(?:[?#]|$)/.test(String(input?.url ?? input))
+}
+
+// 把 200 流里的上游错误映射成 magpie 能识别的状态：429 会歇账号，
+// 5xx 会换下一个成员，400 是请求本身的问题，不换供应商。
+function streamFailureStatus(message) {
+  const text = String(message ?? "")
+  if (/rate limit|too many requests|限流|请求过于频繁/i.test(text)) return 429
+  if (/context|too long|prompt is too long|exceeds|max.*token|token.*limit/i.test(text)) return 400
+  return 502
+}
+
+// Sub2API 网关的账号并发等待队列满（gateway_queue_full）：返回 429
+// "Too many pending requests, please retry later"。这不是额度或限流，只是
+// 上一批长请求还在排队/占用编号池；瞬时重试几次通常就能抢到槽位，不应直接
+// 交给 Magpie 把账号冷却 60 秒并放弃本轮。仅在尚未输出任何内容时重试。
+function isGatewayQueueFullPause(text) {
+  const value = String(text ?? "")
+  return /Too many pending requests|gateway_queue_full/i.test(value)
+}
+
+// 短暂等待后重试同一请求：让网关等待队列里的长请求先释放槽位。
+// 只用于尚未输出任何内容的 429 队列满，最多三次（合计约 9.5 秒）。
+const QUEUE_FULL_RETRY_DELAYS = [1500, 3000, 5000]
+
+function upstreamFailureResponse(status, message) {
+  return Response.json({
+    error: {
+      type: "upstream_error",
+      code: "upstream_stream_failed",
+      message: String(message || "上游在回复完成前中断").slice(0, 1000),
+    },
+  }, { status })
+}
+
+// 限轮数供应商在长会话上先在上游请求之前拦下，返回 502 零输出：
+// magpie 路由组会把它当成「这个成员失败了」直接换下一个（不限轮数）成员，
+// 不会再把同样的长历史发给限轮数上游去触发 session_turn_limit_exceeded。
+// 直接调单个限轮数供应商时，这条 502 会由上层显示为失败，用户可 /new 新开会话。
+function turnLimitRoutedAwayResponse(siteName, detail) {
+  return Response.json({
+    error: {
+      type: "upstream_error",
+      code: "turn_limit_routed_away",
+      message: `${siteName} 会话已达到模型回复轮数上限，为避免长会话报错已跳过本次请求${detail ? `（${detail}）` : ""}，请改用不限轮数的供应商或 /new 新开会话。`,
+    },
+  }, { status: 502 })
+}
+
+// 上游已完整读完，再原样交给 magpie。去掉 content-length/encoding：
+// fetch 已解压，继续保留会按压缩字节去解一份明文。
+function bufferedReplyResponse(fetched, buffered) {
+  const headers = new Headers(fetched.headers)
+  for (const name of ["content-length", "content-encoding", "transfer-encoding"]) headers.delete(name)
+  const response = new Response(buffered.body, {
+    status: fetched.status,
+    statusText: fetched.statusText,
+    headers,
+  })
+  for (const name of ["url", "redirected", "type"]) {
+    Object.defineProperty(response, name, { value: fetched[name] })
+  }
+  return response
+}
+
+const userTurnWindows = new Map()
+
+function userInputFingerprint(item) {
+  return createHash("sha256").update(JSON.stringify(item)).digest("hex")
+}
+
+function userTurnSessionKey(headers, url, input) {
+  const session = headers.get("x-magpie-session") || headers.get("x-magpie-conversation") || ""
+  if (session) return session
+  const first = input.find(isPersonalUserInput)
+  return createHash("sha256")
+    .update(`${url}|${first ? userInputFingerprint(first) : ""}`).digest("hex")
+}
+
+// 每个会话只在新的一条“用户亲自输入”出现时记一次；工具续发沿用上一条
+// 输入，不会重复计数。滚动窗口按请求到达时间近似用户实际输入时间。
+function checkUserTurnWindow(sessionKey, input, rule, now = Date.now()) {
+  const last = [...input].reverse().find(isPersonalUserInput)
+  if (!last) return { allowed: true, count: 0 }
+  const fingerprint = userInputFingerprint(last)
+  let state = userTurnWindows.get(sessionKey)
+  if (!state) {
+    state = { stamps: [], last: "" }
+    userTurnWindows.set(sessionKey, state)
+  }
+  state.stamps = state.stamps.filter(stamp => now - stamp < rule.windowMs)
+  if (state.last === fingerprint) return { allowed: true, count: state.stamps.length }
+  if (state.stamps.length >= rule.max) {
+    return {
+      allowed: false,
+      count: state.stamps.length,
+      retryAfter: Math.max(0, state.stamps[0] + rule.windowMs - now),
+    }
+  }
+  state.stamps.push(now)
+  state.last = fingerprint
+  return { allowed: true, count: state.stamps.length }
+}
+
+function chatflowsTurnLimitMessage(rule, retryAfter) {
+  const minutes = Math.max(1, Math.ceil((retryAfter || rule.windowMs) / 60000))
+  return `ChatflowsAI 每个会话在 1 小时内最多 ${rule.max} 次用户输入，当前窗口已满。` +
+    `请换一个窗口，或使用 /new /clear 开始新会话；约 ${minutes} 分钟后本窗口会释放一次额度。`
+}
+
+function sessionTurnLimitResponse(message) {
+  return Response.json({
+    error: { code: "session_turn_limit_exceeded", message },
+  }, { status: 400 })
+}
+
+// 上游明确说“1 小时 / 100 次”时不要再做历史重排重试：这是滚动速率限制，
+// 不是历史长度限制，重排不会让它提前解除。
+function isHourlyUserLimit(message, rule) {
+  const text = String(message ?? "")
+  if (!rule || rule.unit !== "user" || !rule.max) return false
+  return /(?:1\s*小时|一小时|60\s*分钟|hour|hourly)/i.test(text) &&
+    new RegExp(`(?:^|\\D)${rule.max}(?:\\D|$)`).test(text) &&
+    /(?:用户|user|输入|input|轮|turn)/i.test(text)
+}
+
+function createSitePlugin(input, options, site, turnLimits, providerId = site.id) {
   const magpieDir = String(input?.directory ?? input?.worktree ?? "").trim()
-  const baseUrl = String(options?.baseUrl ?? BASE_URL).replace(/\/+$/, "")
-  // 面板地址默认跟着网关走（同一个主机的 /api/v1），也可以单独配。
-  const panelBase = options?.panelBaseUrl ?? panelBaseFrom(baseUrl)
+  const baseUrl = String(options?.baseUrl ?? site.baseUrl).replace(/\/+$/, "")
+  const panelBase = String(options?.panelBaseUrl ?? panelBaseFrom(baseUrl)).replace(/\/+$/, "")
+  const loginSite = options?.panelBaseUrl ? panelBase : site.panelSite
   // Responses 可选预设 UA；Claude 请求沿用真实客户端发送的 UA。
   const userAgent = resolveUserAgent(options?.userAgent)
-  const historyPacking = options?.historyPacking !== false
-  // 预设只用于冷启动。packResponsesHistory 按 repackQuantum 留出余量并对齐归档边界。
-  const presetModelTurns = options?.presetTurnLimits === false ? undefined : 100
+  // Apifuli 只适配签到与常规供应商能力，不做轮次学习与历史封装。
+  const conversationLimits = site.conversationLimits !== false
+  const historyPacking = conversationLimits && options?.historyPacking !== false
+  // 默认保留 GPT 的 max；只有显式关闭或上游明确拒绝时才降级 xhigh。
+  const preserveMax = options?.preserveMax !== false
+  // ChatflowsAI 的 200 中断只有在本插件零输出时才允许 magpie 换成员。
+  // 星驰只缓冲 max 推理档：这一档的长回复最容易在正文之后被上游中断。
+  const bufferStreams = options?.bufferChatflowsStream === false ? false : site.bufferStreams
+  // ChatflowsAI 只按用户亲自输入计数；其他站点继续用原有的自适应模型轮数。
+  const userTurnLimit = site.turnLimit?.unit === "user" ? site.turnLimit : undefined
+  const modelTurnLimits = site.turnLimit?.modelActions !== false
+  // 站点已知的模型轮数上限：打包时用它兜底，并留 5 轮余量。
+  // 可用 presetTurnLimits=false 关掉，只依赖上游反馈动态学习。
+  const presetTurnLimits = options?.presetTurnLimits !== false
+  const presetModelTurns = presetTurnLimits && site.turnLimit?.unit === "model" && isTurnLimit(site.turnLimit.max)
+    ? site.turnLimit.max : undefined
+  // 路由区分：conversationLimits 关闭的站点是不限轮数成员，长会话可直接进；
+  // 限轮数成员在长会话上先拦截成零输出 502，让路由组换到不限成员，
+  // 不再把长历史发给限轮数上游触发 session_turn_limit_exceeded。
+  // 关闭对话限制的站点（conversationLimits:false）不受此拦截影响。
+  const turnLimitedSite = conversationLimits
+  const routeAwayLongSessions = options?.routeAwayLongSessions !== false
+  // 归档边界按 repackQuantum 对齐（默认 15，实际上限为预算的 1/4）。
   const repackQuantum = Number.isSafeInteger(options?.repackQuantum) && options.repackQuantum > 0
     ? Math.min(options.repackQuantum, 60)
     : undefined
+  // 上游故障恢复（可选，默认关闭）；loop 死循环默认立即重发，不占用恢复预算。
   const upstreamRecovery = options?.upstreamRecovery === true
-  const autoProvisionKeys = options?.autoProvisionKeys === true
-  const probeToolCapabilities = options?.probeToolCapabilities === true
-  const groupStore = groupCacheStore(magpieDir, baseUrl)
-  const turnLimits = createTurnLimitCache(magpieDir)
-  const groupRoutes = new Map()
-
-  // 两种登录方式都读缓存，只有显式开启且费用允许时才发探测请求。
+  // 工具能力探测只对账号池会变的星驰默认开启；其他站点直接按支持工具处理，
+  // 避免刷新模型清单时向站点发出一批测试请求。可用 toolProbe 强制开关；
+  // 新选项名 probeToolCapabilities 与旧名等价（显式 true 开、false 关）。
+  const toolProbeEnabled = options?.toolProbe === true || options?.probeToolCapabilities === true
+    ? true
+    : options?.toolProbe === false || options?.probeToolCapabilities === false
+      ? false
+      : site.toolProbe === true
   async function applyToolSupport(models, ua) {
     const store = await probeCacheStore(magpieDir)
     await mapWithLimit(models, 4, async ({ entry, key, group }) => {
       if (isClaudeModel(entry.id)) return
-      const allowProbe = probeToolCapabilities && (!group || group.source !== "dedicated" && Number(group.rate) <= 1)
+      const allowProbe = toolProbeEnabled && (!group || group.source !== "dedicated" && Number(group.rate) <= 1)
       const supported = await toolSupportWithCache(store, baseUrl, key, entry.id, ua, allowProbe)
       if (typeof supported !== "boolean") return
-      entry.tool_call = supported
-      entry.capabilities.toolcall = supported
+      setToolSupport(entry, supported)
       if (!supported) entry.tag = "曾拒绝工具调用"
     })
   }
+  const groupStore = createGroupStore(magpieDir, baseUrl, panelBase)
+  let groupCache = null
+  const groupRoutes = new Map()
 
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
-      cfg.provider[PROVIDER] ??= {
-        name: "星驰 Xingchi",
+      cfg.provider[site.id] ??= {
+        name: site.name,
         npm: "@ai-sdk/openai", // OpenAI Responses
         api: baseUrl,
         models: Object.fromEntries(Object.entries(MODELS).map(([id, spec]) => [id, modelEntry(spec, id)])),
@@ -1628,25 +1694,46 @@ export const XingchiPlugin = async (input, options) => {
     },
 
     auth: {
-      provider: PROVIDER,
+      provider: site.id,
       methods: [
         {
           // 点一下就能登录：起一个浏览器窗口让用户正常登录，
           // 插件用 CDP 把面板的会话令牌取回来。
           type: "oauth",
-          label: "Xingchi 浏览器登录（可自动签到）",
-          authorize: () => browserAuthorize({ panelBase, userAgent, autoProvisionKeys }),
+          label: `${site.name} 浏览器登录${site.checkin ? "（可自动签到）" : ""}`,
+          prompts: [{
+            type: "password",
+            key: "apiKey",
+            message: `${site.name} API key（请先在面板手动创建并分配分组）`,
+            placeholder: "sk-…",
+          }],
+          authorize: async (inputs) => {
+            const apiKey = String(inputs?.apiKey ?? "").trim()
+            if (!apiKey) return { type: "failed", error: "缺少 API key。请先在面板手动创建并分配分组。" }
+            const login = await browserAuthorize({ panelBase, userAgent, loginSite, name: site.name, apiKey })
+            return { ...login, callback: async () => siteAccount(await login.callback(), site) }
+          },
         },
         {
           type: "api",
-          label: "Xingchi API key",
+          label: `${site.name} API key`,
           placeholder: "sk-…",
+          ...(site.id === "xingchi" ? {} : {
+            prompts: [{ type: "password", key: "apiKey", message: `${site.name} API key`, placeholder: "sk-…" }],
+            async authorize(inputs) {
+              const key = String(inputs?.apiKey ?? "").trim()
+              if (!key) return { type: "failed", error: "缺少 API key" }
+              return siteAccount({ type: "success", key }, site)
+            },
+          }),
         },
         {
           // 网页令牌方式：签到需要面板的 JWT，API key 干不了这事。
           // 面板登录被 Turnstile 守着，只能让用户从浏览器里复制令牌。
           type: "api",
-          label: "Xingchi 网页令牌（服务器/Docker 可用，无需浏览器，可自动签到）",
+          label: site.id === "xingchi"
+            ? "Xingchi 网页令牌（服务器/Docker 可用，无需浏览器，可自动签到）"
+            : `${site.name} 网页令牌${site.checkin ? "（可自动签到）" : ""}`,
           prompts: [
             {
               type: "password",
@@ -1663,7 +1750,7 @@ export const XingchiPlugin = async (input, options) => {
             {
               type: "password",
               key: "apiKey",
-              message: "API key（留空则自动选取）",
+              message: "API key（请先在面板手动创建并分配分组）",
               placeholder: "sk-…",
             },
           ],
@@ -1693,18 +1780,13 @@ export const XingchiPlugin = async (input, options) => {
               return { type: "failed", error: `无法访问面板：${String(err?.message ?? err)}` }
             }
 
-            let key = explicitKey
-            if (!key) {
-              key = await resolvePanelApiKey(panelBase, accessToken, ua, autoProvisionKeys)
-              if (!key) {
-                return {
-                  type: "failed",
-                  error: autoProvisionKeys
-                    ? "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key"
-                    : "没有找到已绑定分组的 API key。请先在星驰面板创建并分配 API key，再重试网页令牌登录；如需插件自动创建/分配 key，请显式启用 autoProvisionKeys（可能会修改面板账号）。",
-                }
+            if (!explicitKey) {
+              return {
+                type: "failed",
+                error: "缺少 API key。请先在面板手动创建并分配分组，再重试网页令牌登录。",
               }
             }
+            const key = explicitKey
 
             // 每个分组（渠道）各一把 key，这样模型清单能同时列出全部渠道。
             let groupKeys = {}
@@ -1715,22 +1797,22 @@ export const XingchiPlugin = async (input, options) => {
                 accessToken,
                 ua,
                 key,
-                autoProvisionKeys,
               )
               groupKeys = gk
               primaryGroup = keyGroups[key] ?? 0
-              await writeGroupCache(groupStore, {
+              groupCache = {
                 groups: Object.fromEntries(
                   groups.map((g) => [String(g.id), { name: g.name, rate: g.rate, source: g.source }]),
                 ),
                 models: {},
                 primary: primaryGroup,
-              })
+              }
+              await groupStore.write(groupCache)
             } catch {
               // 拿不到分组就不分组
             }
 
-            return {
+            return siteAccount({
               type: "success",
               key,
               accountId: email,
@@ -1741,7 +1823,7 @@ export const XingchiPlugin = async (input, options) => {
                 groupKeys,
                 primaryGroup,
               },
-            }
+            }, site)
           },
         },
       ],
@@ -1762,12 +1844,44 @@ export const XingchiPlugin = async (input, options) => {
         if (!key) return { error: "没有登录", windows: [] }
         const ua = pickUserAgent(null, userAgent)
         try {
-          const res = await fetch(`${baseUrl}/usage`, {
-            headers: { authorization: `Bearer ${key}`, "user-agent": ua },
-            signal: AbortSignal.timeout(15000),
-          })
-          if (!res.ok) return { error: `星驰 answered ${res.status}`, windows: [] }
-          const u = await res.json()
+          // 面板统计、面板余额/签到、网关余额同时读。网关慢或超时也不能
+          // 把整个 usage 拖过 magpie 的 20 秒上限：面板有数据就照常显示。
+          // 网关与面板并行读：网关信号最先创建，面板三秒信号随后紧跟创建，
+          // 两者都是相对起点计时，面板窗口不会被生产者初始化顺序悄悄吃掉。
+          const gatewaySignal = AbortSignal.timeout(15000)
+          const panelSignal = AbortSignal.timeout(3000)
+          const panelStatsPromise = readPanelUsageStats(panelBase, auth, ua, panelSignal)
+          const panelPromise = readPanelUsageWindows(input, auth, panelBase, ua, site, providerId, panelSignal)
+            .catch(() => ({ windows: [], balance: undefined, auth }))
+          void autoCheckinOnce(input, auth, panelBase, site, providerId, ua, panelSignal)
+          let u = {}
+          let gatewayError = ""
+          try {
+            const res = await fetch(`${baseUrl}/usage`, {
+              headers: { authorization: `Bearer ${key}`, "user-agent": ua },
+              signal: gatewaySignal,
+            })
+            if (res.ok) {
+              try { u = await res.json() } catch { gatewayError = `${site.name} returned invalid usage JSON` }
+            } else {
+              gatewayError = `${site.name} answered ${res.status}`
+            }
+          } catch (err) {
+            gatewayError = String(err?.message ?? err)
+          }
+          const totalUsage = u?.usage?.total ?? {}
+          const days = Array.isArray(u?.daily_usage) ? u.daily_usage : []
+          let lotterySpent = Number(totalUsage.actual_cost ?? totalUsage.cost)
+          if (!Number.isFinite(lotterySpent) || lotterySpent === 0) {
+            lotterySpent = days.reduce((sum, day) => sum + Number(day?.actual_cost ?? day?.cost ?? 0) || 0, 0)
+          }
+          const lotteryPromise = site.id === "xingchi"
+            ? panelPromise.then(panel => xingchiLottery.tick(
+              input, panel.auth ?? auth, panelBase, ua, lotterySpent, panelSignal,
+            )).catch(() => null)
+            : Promise.resolve(null)
+          const [panelStats, panel, lottery] = await Promise.all([panelStatsPromise, panelPromise, lotteryPromise])
+          const windows = []
 
           const quota = u?.quota ?? {}
           const unit =
@@ -1776,26 +1890,35 @@ export const XingchiPlugin = async (input, options) => {
               : typeof quota.unit === "string"
                 ? quota.unit
                 : "USD"
-          const balance = Number(u?.balance ?? quota.remaining)
-          const remaining = Number(u?.remaining ?? quota.remaining)
+          let balance = Number(u?.balance ?? quota.remaining)
+          if (!Number.isFinite(balance)) balance = panel.balance
+          let remaining = Number(u?.remaining ?? quota.remaining)
+          if (!Number.isFinite(remaining)) remaining = panel.balance
           const limit = Number(quota.limit)
           const used = Number(quota.used)
 
           const today = u?.usage?.today ?? {}
-          const requests = Number(today.requests)
-          const tokens = Number(today.total_tokens)
+          let requests = Number(today.requests)
+          let tokens = Number(today.total_tokens)
 
           // 各天的花费。网关的 usage.total 是它们的和；拿不到就按天累加。
-          const days = Array.isArray(u?.daily_usage) ? u.daily_usage : []
           const sumDays = () =>
             days.reduce((a, d) => a + Number(d?.actual_cost ?? d?.cost ?? 0) || 0, 0)
-          const totalUsage = u?.usage?.total ?? {}
           let spent = Number(totalUsage.actual_cost ?? totalUsage.cost)
-          if (!Number.isFinite(spent)) spent = sumDays()
+          if (!Number.isFinite(spent) || spent === 0) spent = panelStats?.totalCost ?? sumDays()
           let todayCost = Number(today.actual_cost ?? today.cost)
-          if (!Number.isFinite(todayCost)) todayCost = sumDays()
-
-          const windows = []
+          if (!Number.isFinite(todayCost) || todayCost === 0) {
+            todayCost = panelStats?.todayCost ?? todayCost
+          }
+          if (!Number.isFinite(requests) || requests === 0) requests = panelStats?.todayRequests
+          if (!Number.isFinite(tokens) || tokens === 0) tokens = panelStats?.todayTokens
+          // ChatflowsAI 的面板读数是账号级 actual cost，比可能停用的网关读数可靠。
+          if (site.panelUsageAuthoritative && panelStats) {
+            if (Number.isFinite(panelStats.totalCost)) spent = panelStats.totalCost
+            if (Number.isFinite(panelStats.todayCost)) todayCost = panelStats.todayCost
+            if (Number.isFinite(panelStats.todayRequests)) requests = panelStats.todayRequests
+            if (Number.isFinite(panelStats.todayTokens)) tokens = panelStats.todayTokens
+          }
 
           // 1) 额度：已用 / 总量 + 进度条
           //
@@ -1813,7 +1936,8 @@ export const XingchiPlugin = async (input, options) => {
               unit,
               display: `${used.toFixed(2)} / ${limit.toFixed(2)} ${unit} · 剩余 ${(100 - pct).toFixed(1)}%`,
             })
-          } else if (Number.isFinite(spent) && Number.isFinite(balance) && spent + balance > 0) {
+          } else if (site.id === "xingchi" && Number.isFinite(spent) && Number.isFinite(balance) && spent + balance > 0) {
+            // 星驰钱包制：额度 = 已用 /（余额+已用），与上游一致；其余站点仍只报累计消费。
             const granted = balance + spent
             const pct = (spent / granted) * 100
             windows.push({
@@ -1824,6 +1948,15 @@ export const XingchiPlugin = async (input, options) => {
               unit,
               display: `${spent.toFixed(2)} / ${granted.toFixed(2)} ${unit} · 剩余 ${(100 - pct).toFixed(1)}%`,
             })
+          } else if (Number.isFinite(spent) && spent > 0) {
+            // 钱包制没有真实额度上限；不造一个假配额，只报累计消费，余额由顶层 balance 显示。
+            windows.push({
+              name: "累计消费",
+              display: `${spent.toFixed(2)} ${unit}`,
+              aside: true,
+            })
+          } else if (Number.isFinite(balance)) {
+            windows.push({ name: "余额", display: `${balance.toFixed(2)} ${unit}`, aside: true })
           }
 
           // 3) 今日消费
@@ -1834,20 +1967,13 @@ export const XingchiPlugin = async (input, options) => {
             windows.push({ name: "今日消费", display: bits.join(" · "), aside: true })
           }
 
-          // 面板读取、续期、抽奖共用 3 秒，不能拖过宿主的用量查询上限。
-          const panelSignal = AbortSignal.timeout(3000)
-          const panel = await readPanelUsageWindows(input, auth, panelBase, ua, panelSignal)
           windows.push(...panel.windows)
+          if (lottery) windows.push(lottery)
 
-          // 新消费或已知待办驱动单次抽奖；失败保留已经读到的额度。
-          try {
-            const lotWin = await tickLottery(input, panel.auth, panelBase, ua, spent, panelSignal)
-            if (lotWin) windows.push(lotWin)
-          } catch {
-            // 忽略
+          if (gatewayError && windows.length === 0) {
+            return { error: gatewayError, windows: [] }
           }
-
-          const out = { plan: u?.planName ?? u?.mode ?? null, windows }
+          const out = { plan: u?.planName ?? u?.mode ?? (gatewayError ? "钱包余额" : null), windows }
 
           // 顶层余额：magpie 记历史，账号卡片据此画走势图
           const shown = Number.isFinite(balance) ? balance : remaining
@@ -1857,24 +1983,37 @@ export const XingchiPlugin = async (input, options) => {
           return { error: String(err?.message ?? err), windows: [] }
         }
       },
-      // 每日签到：面板的 /user/checkin，用网页会话令牌鉴权。
+      // 每日签到：星驰走面板的 /user/checkin，另外两个站点走自定义签到页的
+      // /api/checkin 系列；OpenMinds 走每日领取页 /claim/api；JarvisAI 走福利页
+      // /perks/api；都用网页会话令牌鉴权。
       async checkin(getAuth) {
         const auth = await getAuth()
         if (!apiKeyOf(auth)) return { outcome: "failed", message: "账号未登录" }
 
         const ua = pickUserAgent(null, userAgent)
+        const mode = checkinMode(site)
+        const statusPath = checkinStatusPath(site, mode)
+        const readState = (token) => mode === "custom" || mode === "claim" || mode === "perks"
+          ? panelApiRequest(panelBase, statusPath, { token, ua })
+          : panelRequest(panelBase, statusPath, { token, ua })
         let token = String(panelTokenOf(auth) ?? "").trim()
         if (!token) {
           return {
             outcome: "ineligible",
             message:
-              "该账号没有网页会话令牌，无法自动签到。请用「Xingchi 浏览器登录」或「网页令牌」方式登录。",
+              `该账号没有网页会话令牌，无法自动签到。请用「${site.name} 浏览器登录」或「网页令牌」方式登录。`,
           }
+        }
+        const finishXingchiCheckin = async result => {
+          if (site.id !== "xingchi" || !["claimed", "done"].includes(result.outcome)) return result
+          const lottery = await xingchiLottery.drain(panelBase, token, ua).catch(() => null)
+          if (lottery?.message) result.message = `${result.message} · ${lottery.message}`
+          return result
         }
 
         let state
         try {
-          state = await panelRequest(panelBase, "/user/checkin", { token, ua })
+          state = await readState(token)
         } catch (err) {
           return { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }
         }
@@ -1885,22 +2024,272 @@ export const XingchiPlugin = async (input, options) => {
           if (!renewed) {
             return {
               outcome: "failed",
-              message: "网页会话已过期，请重新登录（magpie plugin login xingchi）",
+              message: `${site.name} 网页会话已过期，请运行 magpie plugin login xingchi 并选择该站点重新登录`,
             }
           }
           token = renewed.accessToken
-          await persistPanelSession(input, auth, renewed)
+          await persistPanelSession(input, auth, renewed, providerId)
           try {
-            state = await panelRequest(panelBase, "/user/checkin", { token, ua })
+            state = await readState(token)
           } catch (err) {
             return { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }
           }
         }
 
         if (!state.ok) {
+          // 站点没有部署签到接口时是 404，属于未开放，不是失败。
+          if (state.status === 404) {
+            return { outcome: "inactive", message: `${site.name} 当前没有提供每日签到` }
+          }
           return {
             outcome: "failed",
             message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}`,
+          }
+        }
+
+        if (mode === "custom") {
+          if (!panelSucceeded(state)) {
+            return {
+              outcome: "failed",
+              message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}`,
+            }
+          }
+          const summary = customCheckinData(state)
+          if (summary.enabled === false) {
+            return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
+          }
+          if (summary.checkedIn) {
+            return {
+              outcome: "done",
+              streak: summary.streak,
+              ...(summary.until ? { until: summary.until } : {}),
+              message: `今天已签到${summary.streak !== undefined ? `，连续 ${summary.streak} 天` : ""}`,
+            }
+          }
+          if (!summary.canCheckin) {
+            return { outcome: "inactive", message: "当前不在可签到时段" }
+          }
+
+          let claim
+          try {
+            claim = await panelApiRequest(panelBase, site.checkin.claimPath, { method: "POST", token, ua })
+          } catch (err) {
+            return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
+          }
+          if (panelSucceeded(claim)) {
+            const credit = Number(claim.data?.amount ?? summary.amount)
+            const streak = Number(claim.data?.streak ?? summary.streak)
+            return {
+              outcome: "claimed",
+              credit: Number.isFinite(credit) ? credit : undefined,
+              streak: Number.isFinite(streak) ? streak : undefined,
+              ...(summary.until ? { until: summary.until } : {}),
+              message: `签到成功，获得 ${Number.isFinite(credit) ? credit : 0} 额度`,
+            }
+          }
+          if (claim.status === 409 || claim.code === 409 || claim.reason === "CHECKIN_ALREADY_CLAIMED") {
+            return {
+              outcome: "done",
+              ...(summary.until ? { until: summary.until } : {}),
+              message: "今天已经签过到了",
+            }
+          }
+          return {
+            outcome: "failed",
+            message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}`,
+          }
+        }
+
+        if (mode === "claim") {
+          const summary = claimCheckinData(state)
+          if (!summary.enabled) {
+            return { outcome: "inactive", message: "站点当前没有开启每日领取" }
+          }
+          if (summary.checkedIn) {
+            return {
+              outcome: "done",
+              until: summary.until,
+              message: `今天已领取${summary.amount !== undefined ? `，到账 $${summary.amount}` : ""}`,
+            }
+          }
+          if (!summary.canClaim) {
+            return { outcome: "inactive", until: summary.until, message: "当前余额已满，暂无可领取额度" }
+          }
+
+          let claim
+          try {
+            claim = await panelApiRequest(panelBase, site.checkin.claimPath, { method: "POST", token, ua })
+          } catch (err) {
+            return { outcome: "failed", message: `领取失败：${String(err?.message ?? err)}` }
+          }
+          if (panelSucceeded(claim)) {
+            const credit = Number(claim.data?.amount ?? summary.amount)
+            return {
+              outcome: "claimed",
+              credit: Number.isFinite(credit) ? credit : undefined,
+              until: summary.until,
+              message: `领取成功，获得 $${Number.isFinite(credit) ? credit : 0} 额度`,
+            }
+          }
+          if (claim.status === 409 || claim.code === 409 ||
+              /already|已签到|已领取|已领取过|请先登录/i.test(String(claim.message ?? claim.reason ?? ""))) {
+            return {
+              outcome: "done",
+              until: summary.until,
+              message: "今天已经领取过了",
+            }
+          }
+          return {
+            outcome: "failed",
+            message: `领取失败：${claim.message ?? claim.data?.error ?? `HTTP ${claim.status}`}`,
+          }
+        }
+
+        if (mode === "perks") {
+          const summary = perksCheckinData(state)
+          if (!summary.enabled) {
+            return { outcome: "inactive", message: "站点当前没有开启签到活动或账号不可用" }
+          }
+          if (summary.checkedIn) {
+            return {
+              outcome: "done",
+              streak: summary.streak,
+              until: summary.until,
+              message: `今天已签到${summary.streak !== undefined ? `，连续 ${summary.streak} 天` : ""}`,
+            }
+          }
+
+          let claim
+          try {
+            claim = await panelApiRequest(panelBase, site.checkin.claimPath, { method: "POST", token, ua })
+          } catch (err) {
+            return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
+          }
+          if (panelSucceeded(claim)) {
+            const credit = Number(claim.data?.amount ?? summary.amount)
+            const streak = Number(claim.data?.streak ?? summary.streak)
+            return {
+              outcome: "claimed",
+              credit: Number.isFinite(credit) ? credit : undefined,
+              streak: Number.isFinite(streak) ? streak : undefined,
+              until: summary.until,
+              message: `签到成功，获得 $${Number.isFinite(credit) ? credit : 0} 额度${Number.isFinite(streak) ? `，连续 ${streak} 天` : ""}`,
+            }
+          }
+          if (claim.status === 409 || claim.code === 409 ||
+              /already|已签到|已领取|请先登录/i.test(String(claim.message ?? claim.reason ?? claim.data?.error ?? ""))) {
+            return {
+              outcome: "done",
+              until: summary.until,
+              message: "今天已经签过到了",
+            }
+          }
+          return {
+            outcome: "failed",
+            message: `签到失败：${claim.message ?? claim.data?.error ?? `HTTP ${claim.status}`}`,
+          }
+        }
+
+        if (mode === "redeem") {
+          if (!panelSucceeded(state)) {
+            return {
+              outcome: "failed",
+              message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}`,
+            }
+          }
+          const summary = redeemCheckinData(state)
+          if (!summary.enabled) {
+            return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
+          }
+          if (summary.checkedIn) {
+            return {
+              outcome: "done",
+              streak: summary.streak,
+              until: summary.until,
+              message: `今天已签到${summary.streak !== undefined ? `，连续 ${summary.streak} 天` : ""}`,
+            }
+          }
+
+          let claim
+          try {
+            claim = await panelRequest(panelBase, site.checkin.claimPath, { method: "POST", token, ua })
+          } catch (err) {
+            return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
+          }
+          if (panelSucceeded(claim)) {
+            const credit = Number(claim.data?.reward ?? summary.amount)
+            const streak = Number(claim.data?.consecutive_days ?? summary.streak)
+            return {
+              outcome: "claimed",
+              credit: Number.isFinite(credit) ? credit : undefined,
+              streak: Number.isFinite(streak) ? streak : undefined,
+              until: summary.until,
+              message: `签到成功，获得 ¥${Number.isFinite(credit) ? credit : 0} 余额`,
+            }
+          }
+          if (claim.status === 409 || claim.code === 409 ||
+              /already|已签到|已领取/i.test(String(claim.message ?? claim.reason ?? ""))) {
+            return {
+              outcome: "done",
+              until: summary.until,
+              message: "今天已经签过到了",
+            }
+          }
+          return {
+            outcome: "failed",
+            message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}`,
+          }
+        }
+
+        if (mode === "signin") {
+          if (!panelSucceeded(state)) {
+            return {
+              outcome: "failed",
+              message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}`,
+            }
+          }
+          const summary = signinCheckinData(state)
+          if (!summary.enabled) {
+            return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
+          }
+          if (summary.checkedIn) {
+            return {
+              outcome: "done",
+              streak: summary.streak,
+              until: summary.until,
+              message: `今天已签到${summary.streak !== undefined ? `，连续 ${summary.streak} 天` : ""}`,
+            }
+          }
+
+          let claim
+          try {
+            claim = await panelRequest(panelBase, site.checkin.claimPath, { method: "POST", token, ua })
+          } catch (err) {
+            return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
+          }
+          // 已经签过时接口仍可能返回 200，用 already_checked_in 区分。
+          if (panelSucceeded(claim) && claim.data?.already_checked_in !== true) {
+            const credit = Number(claim.data?.reward_amount ?? summary.amount)
+            const streak = Number(claim.data?.current_streak ?? summary.streak)
+            return {
+              outcome: "claimed",
+              credit: Number.isFinite(credit) ? credit : undefined,
+              streak: Number.isFinite(streak) ? streak : undefined,
+              until: summary.until,
+              message: `签到成功，获得 ¥${Number.isFinite(credit) ? credit : 0} 余额`,
+            }
+          }
+          if (claim.data?.already_checked_in === true || claim.status === 409 || claim.code === 409 ||
+              /already|已签到|已领取/i.test(String(claim.message ?? claim.reason ?? ""))) {
+            return {
+              outcome: "done",
+              until: summary.until,
+              message: "今天已经签过到了",
+            }
+          }
+          return {
+            outcome: "failed",
+            message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}`,
           }
         }
 
@@ -1910,15 +2299,9 @@ export const XingchiPlugin = async (input, options) => {
         if (status.enabled === false) {
           return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
         }
-        // 签到后顺手清掉本周已积累的抽奖票和盲盒；失败不影响签到本身。
-        const finish = async (result) => {
-          const lottery = await drainLottery(panelBase, token, ua).catch(() => null)
-          if (lottery?.message) result.message = `${result.message} · ${lottery.message}`
-          return result
-        }
         if (status.claimed_today === true) {
           const total = typeof status.total_count === "number" ? status.total_count : undefined
-          return await finish({
+          return finishXingchiCheckin({
             outcome: "done",
             streak: total,
             ...(next ? { until: next } : {}),
@@ -1937,7 +2320,7 @@ export const XingchiPlugin = async (input, options) => {
         if (panelSucceeded(claim)) {
           const amount = claim.data?.amount ?? status.amount
           const total = claim.data?.status?.total_count ?? status.total_count
-          return await finish({
+          return finishXingchiCheckin({
             outcome: "claimed",
             credit: typeof amount === "number" ? amount : undefined,
             streak: typeof total === "number" ? total : undefined,
@@ -1946,7 +2329,7 @@ export const XingchiPlugin = async (input, options) => {
           })
         }
         if (claim.reason === "CHECKIN_ALREADY_CLAIMED") {
-          return await finish({
+          return finishXingchiCheckin({
             outcome: "done",
             ...(next ? { until: next } : {}),
             message: "今天已经签过到了",
@@ -1996,7 +2379,6 @@ export const XingchiPlugin = async (input, options) => {
             }
 
             let claudeRequest = false
-            let requestModel
             const multipart = headers.get("content-type")?.includes("multipart")
             let body = init?.body
             if (body == null && !multipart && input instanceof Request && input.body) {
@@ -2007,23 +2389,33 @@ export const XingchiPlugin = async (input, options) => {
             let serialized
             let scope
             let modelScope
-            let responsesPost = false
             let toolScope
+            let requestModel = ""
+            let requestCredential = ""
             let encode
             let canPack = false
+            let maxRequested = false
             const packingOptions = async () => {
-              const [maxTurns, maxModelTurns] = await Promise.all([turnLimits.get(scope), turnLimits.get(modelScope)])
+              const learnedTurns = scope ? await turnLimits.get(scope) : undefined
+              const maxTurns = isTurnLimit(learnedTurns) ? learnedTurns : userTurnLimit?.max
+              const learnedModelTurns = modelTurnLimits && modelScope
+                ? await turnLimits.get(modelScope) : undefined
+              // 预设直接作打包预算（上游对齐到量子后自然留余量，不再额外 -5）；
+              // 学习值优先。预检转走另用原始预设上限判定，避免打包后计数
+              // 略高于学习预算就误拦截正常长会话。
+              const presetBudget = isTurnLimit(presetModelTurns) ? presetModelTurns : undefined
+              const learnedBudget = Number.isSafeInteger(learnedModelTurns) && learnedModelTurns >= 0
+                ? learnedModelTurns : undefined
+              const maxModelTurns = learnedBudget !== undefined ? learnedBudget : presetBudget
               return {
-                historyPacking,
-                maxTurns,
-                maxModelTurns: maxModelTurns ?? (responsesPost ? presetModelTurns : undefined),
-                repackQuantum,
+                historyPacking, maxTurns, maxModelTurns, preserveMax, repackQuantum,
+                userInputOnly: userTurnLimit?.includeToolResults === false,
               }
             }
             if (body != null && !multipart) {
               const sourceBody = body
               const text = typeof sourceBody === "string" ? sourceBody : new TextDecoder().decode(sourceBody)
-              let normalized = normalizeResponsesBody(text, { historyPacking: false })
+              let normalized = normalizeResponsesBody(text, { historyPacking: false, preserveMax })
 
               const marked = modelInBody(text)
               if (marked) normalized = stripModelMark(normalized, marked.raw)
@@ -2035,7 +2427,7 @@ export const XingchiPlugin = async (input, options) => {
                   const group = marked?.group ?? routing.modelGroups?.[parsed?.model]
                   const groupKey = routing.groupKeys?.[group]
                   if (group && !groupKey) {
-                    return Response.json({ error: { code: "group_key_unavailable", message: "The API key for this Xingchi model group is unavailable. Refresh the model list or sign in again." } }, { status: 503 })
+                    return Response.json({ error: { code: "group_key_unavailable", message: `The API key for this ${site.name} model group is unavailable. Refresh the model list or sign in again.` } }, { status: 503 })
                   }
                   if (groupKey) {
                     if (headers.has("x-api-key")) headers.set("x-api-key", groupKey)
@@ -2053,31 +2445,91 @@ export const XingchiPlugin = async (input, options) => {
                 : value => value === text ? sourceBody : new TextEncoder().encode(value)
               try {
                 const parsed = JSON.parse(originalText)
-                requestModel = typeof parsed?.model === "string" ? parsed.model : undefined
                 claudeRequest = isClaudeModel(parsed?.model)
+                const requestedEffort = String(parsed?.reasoning?.effort ?? "").toLowerCase()
+                maxRequested = preserveMax && !claudeRequest &&
+                  (requestedEffort === "max" || requestedEffort === "ultra")
                 if (parsed && typeof parsed === "object" && "input" in parsed) {
                   canPack = Array.isArray(parsed.input) && (parsed.input.filter(item => item?.role === "user").length > 1 ||
                     countResponsesModelTurns(parsed.input) > 0)
                   const url = input?.url ?? String(input)
                   const credential = headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? headers.get("x-api-key")
-                  if (credential) {
+                  requestModel = String(parsed.model ?? "")
+                  requestCredential = String(credential ?? "")
+                  if (conversationLimits && credential) {
                     scope = turnLimitScope(url, credential, parsed.model)
-                    modelScope = turnLimitScope(url, credential, parsed.model, "model")
-                    responsesPost = !!modelScope && credentialAllowed && !claudeRequest && isResponsesPost(input, init, baseUrl)
-                    if (responsesPost && Array.isArray(parsed.tools) &&
-                        parsed.tools.some(tool => tool?.type === "function" || tool?.type === "custom")) {
-                      toolScope = cacheKey(baseUrl, credential, parsed.model)
+                    if (modelTurnLimits) {
+                      modelScope = turnLimitScope(url, credential, parsed.model, "model")
                     }
+                  }
+                  // 工具学习只认同源 POST /responses 且请求真的带 function/custom 工具；
+                  // 作用域绑实际发出的分组 key，避免把拒绝记到别的渠道头上。
+                  if (credential && credentialAllowed && !claudeRequest &&
+                      isResponsesPost(input, init, baseUrl) &&
+                      Array.isArray(parsed.tools) &&
+                      parsed.tools.some(tool => tool?.type === "function" || tool?.type === "custom")) {
+                    toolScope = cacheKey(baseUrl, credential, parsed.model)
                   }
                 }
               } catch {}
               serialized = normalizeResponsesBody(originalText, await packingOptions())
               body = encode(serialized)
               replayable = true
+
+              // 路由区分（限轮数侧）：发往限轮数供应商的长会话在上游调用前就
+              // 零输出拦截成 502，让 magpie 路由组直接换到不限轮数成员；
+              // 不再把长历史实际发过去吃 session_turn_limit_exceeded。
+              // 判定口径：打包后仍超过有效预算（学习值优先预设），或原始历史
+              // 模型动作已达预设上限量级。手动 historyPacking 关闭时也拦截，
+              // 避免关掉打包后长会话直接撞限。不限轮数站点不进这里。
+              if (turnLimitedSite && routeAwayLongSessions && replayable && !multipart) {
+                try {
+                  const packed = JSON.parse(serialized).input
+                  const original = JSON.parse(originalText).input
+                  if (Array.isArray(packed) && Array.isArray(original)) {
+                    const limits = await packingOptions()
+                    const packedModels = countResponsesModelTurns(packed)
+                    // 转走门槛只认原始预设上限：学习预算是打包目标而非门槛，
+                    // 打包后 90 条 ≤ 预设 105 就放行，真正的拒绝由重试路径处理。
+                    const modelBudget = isTurnLimit(presetModelTurns) ? presetModelTurns : limits.maxModelTurns
+                    // 只在打包后仍超门槛（或关掉打包且原文就超门槛）时拦截；
+                    // 原文再长、但打包能压进门槛的长会话照常发送。
+                    const overBudget = Number.isSafeInteger(modelBudget) && modelBudget >= 0 &&
+                      packedModels > modelBudget
+                    const userBudget = limits.maxTurns
+                    const packedUsers = countUserInputs(packed, { includeToolResults: !limits.userInputOnly })
+                    const overUserBudget = isTurnLimit(userBudget) && packedUsers > userBudget
+                    if (overBudget || overUserBudget) {
+                      const detail = overBudget
+                        ? `已打包 ${packedModels} 个模型动作，仍超过上限 ${modelBudget}`
+                        : `用户轮次 ${packedUsers}，超过上限 ${userBudget}`
+                      return turnLimitRoutedAwayResponse(site.name, detail)
+                    }
+                  }
+                } catch {}
+              }
             }
             if (!claudeRequest) headers.set("user-agent", requestUserAgent(requestModel, headers.get("user-agent"), userAgent))
             // fetch 不会像 Authorization 一样自动从跨域重定向移除 x-api-key。
             const redirect = headers.has("x-api-key") ? "manual" : init?.redirect
+
+            // ChatflowsAI 的滚动窗口：只在新用户输入出现时计数，工具续发不计。
+            if (userTurnLimit && conversationLimits && replayable &&
+                !headers.get("x-magpie-subagent") && !headers.get("x-magpie-parent-subagent")) {
+              try {
+                const history = JSON.parse(serialized).input
+                const original = JSON.parse(originalText).input
+                if (Array.isArray(history)) {
+                  // 没有会话头时用打包前的首条用户输入做键，避免归档换掉首条后丢计数。
+                  const keyed = Array.isArray(original) ? original : history
+                  const sessionKey = userTurnSessionKey(headers, String(input?.url ?? input), keyed)
+                  const gate = checkUserTurnWindow(sessionKey, history, userTurnLimit)
+                  if (!gate.allowed) {
+                    return sessionTurnLimitResponse(chatflowsTurnLimitMessage(userTurnLimit, gate.retryAfter))
+                  }
+                }
+              } catch {}
+            }
 
             // 上游路由死循环（loop detected）是节点池的瞬时故障，立即重发基本就能命中正常节点，
             // 所以不必等用户打开 upstreamRecovery，也不占用那 15 秒退避预算。
@@ -2085,39 +2537,46 @@ export const XingchiPlugin = async (input, options) => {
               recoveryRequestAllowed(input, init, baseUrl, serialized)
             const canRecover = upstreamRecovery && recoverable
             const canRetryLoop = recoverable
-            const signal = init?.signal ?? input?.signal
+            const recoverySignal = init?.signal ?? input?.signal
             const recoveryState = { attempts: 0, loopAttempts: 0, waitedMs: 0 }
             const recover = async (failure, response) => {
               const loop = recoveryKind(failure) === "loop"
               if (loop ? !canRetryLoop : !canRecover) return false
-              signal?.throwIfAborted()
+              recoverySignal?.throwIfAborted()
               const plan = recoveryPlan(failure, recoveryState, response?.headers.get("retry-after"))
               if (!plan) return false
               if (plan.loop) recoveryState.loopAttempts++
               else recoveryState.attempts++
               recoveryState.waitedMs += plan.delay
               if (response?.body) await response.body.cancel().catch(() => {})
-              await waitForRecovery(plan.delay, signal)
+              await waitForRecovery(plan.delay, recoverySignal)
               return true
             }
             let uaRetried = false
             let transportRetried = false
             let turnRetried = false
+            let maxRetried = false
+            let streamRetried = false
+            let queueFullRetried = 0
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
               const sentModels = countResponsesModelTurns(sentHistory)
               const rememberFeedback = async feedback => {
-                if (!feedback) return
+                if (!conversationLimits || !feedback) return
                 if (feedback.metric === "user") return turnLimits.remember(scope, feedback.limit)
+                if (!modelTurnLimits) return
                 if (feedback.limit === undefined && sentModels === 0) return
                 // A reported model count is a rejected count, not an exact ceiling. Back off conservatively.
+                // rejectedAt 105 且首发已按预设打包到 90 时，min/2 仍为 45，
+                // 第二轮必须真的用 45 打包才可能压到 mock 的 >10 阈值以下。
                 const proposed = feedback.limit === undefined
                   ? Math.floor(Math.min(feedback.rejectedAt, sentModels) / 2) : Math.max(0, feedback.limit - 5)
                 await turnLimits.remember(modelScope, proposed, "model")
               }
+              const attemptStarted = Date.now()
               let fetched
               try {
-                if (canRecover) signal?.throwIfAborted()
+                if (canRecover) recoverySignal?.throwIfAborted()
                 fetched = await fetch(input, { ...init, headers, body, redirect })
               } catch (error) {
                 const failure = transportFailure(error)
@@ -2125,52 +2584,75 @@ export const XingchiPlugin = async (input, options) => {
                 // upstreamRecovery 关着时也给连接级失败一次机会：响应头之前就断了，
                 // 上游通常还没开始生成，重发不会重复计费；只补一次，不放大问题。
                 if (failure && !transportRetried && replayable && credentialAllowed &&
-                    recoveryRequestAllowed(input, init, baseUrl, serialized) && !signal?.aborted) {
+                    recoveryRequestAllowed(input, init, baseUrl, serialized) && !recoverySignal?.aborted) {
                   transportRetried = true
-                  await waitForRecovery(1200, signal)
+                  await waitForRecovery(1200, recoverySignal)
                   continue
                 }
                 throw error
               }
-              const canFallbackUa = !claudeRequest && !requiresCodexClient(requestModel) && fetched.status === 403 && replayable && !uaRetried &&
-                headers.get("user-agent") !== DEFAULT_UA
-              const observeFailure = toolScope && !fetched.redirected ? async failure => {
-                if (rejectsToolCalls(failure, fetched.status)) {
-                  await rememberProbe(await probeCacheStore(magpieDir), toolScope, false)
-                }
-              } : undefined
+              // ChatflowsAI 偶发 200 后中断。整段读完再交给 magpie：
+              // 成功时一次放出完整流，失败时这里仍是零输出，magpie 才会换成员。
+              // 星驰只对 max 档做同样的缓冲。
+              const shouldBuffer = bufferStreams === true ||
+                (bufferStreams === "max" && maxRequested)
+              const buffered = shouldBuffer && isResponsesStreamRequest(input, fetched)
+                ? await bufferStreamResponse(fetched)
+                : null
+              const canFallbackUa = !claudeRequest && !requiresCodexClient(requestModel) &&
+                (fetched.status === 403 || buffered?.errorCode === "client_not_allowed") &&
+                replayable && !uaRetried && headers.get("user-agent") !== DEFAULT_UA
+              const peekForMax = maxRequested && !maxRetried
               let inspected
-              try {
-                inspected = scope || canFallbackUa || canRecover || canRetryLoop ? await inspectStreamTurnLimit(fetched,
-                  (_limit, feedback) => rememberFeedback(feedback), {
-                    peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || canRecover || canRetryLoop,
-                    recovery: canRecover || canRetryLoop,
-                    onFailure: observeFailure,
-                  }) : { response: fetched }
-              } catch (error) {
-                // 仅预读阶段抛出的连接错误可恢复；此时还没有向客户端交付输出。
-                if (await recover(recoveryTransportFailure(error))) continue
-                throw error
+              if (buffered) {
+                inspected = {
+                  response: buffered.ok
+                    ? bufferedReplyResponse(fetched, buffered)
+                    : upstreamFailureResponse(streamFailureStatus(buffered.message), buffered.message),
+                  feedback: buffered.feedback,
+                  errorCode: buffered.errorCode,
+                  errorText: buffered.errorText,
+                  buffered: true,
+                }
+              } else {
+                try {
+                  inspected = scope || canFallbackUa || peekForMax || canRecover || canRetryLoop ? await inspectStreamTurnLimit(fetched,
+                    (_limit, feedback) => rememberFeedback(feedback), {
+                      peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || peekForMax || canRecover || canRetryLoop,
+                      recovery: canRecover || canRetryLoop,
+                      onFailure: async failure => {
+                        if (toolScope && failure && rejectsToolCalls(failure)) {
+                          await rememberProbe(await probeCacheStore(magpieDir), toolScope, false)
+                        }
+                      },
+                    })
+                    : { response: fetched }
+                } catch (error) {
+                  // 仅预读阶段抛出的连接错误可恢复；此时还没有向客户端交付输出。
+                  if (await recover(recoveryTransportFailure(error))) continue
+                  throw error
+                }
               }
               const res = inspected.response
               let feedback = inspected.feedback
               let clientNotAllowed = inspected.errorCode === "client_not_allowed" || isClientRejection(inspected.failure)
               let nonInteractiveClientRejected = isNonInteractiveClientRejection(inspected.failure)
               let incompleteError = false
+              let errorText = String(inspected.errorText ?? "")
               let outputStarted = false
               let failure = inspected.failure
-              if (replayable && feedback === undefined &&
+              if (!inspected.buffered && replayable && feedback === undefined &&
                   !res.headers.get("content-type")?.includes("text/event-stream") &&
                   (!res.ok || res.headers.get("content-type")?.includes("application/json"))) {
                 let error
                 if (canRecover) {
-                  const errorText = await readRecoveryText(res, signal)
-                  if (errorText === undefined) {
+                  const errorTextBody = await readRecoveryText(res, recoverySignal)
+                  if (errorTextBody === undefined) {
                     incompleteError = true
                   } else {
-                    clientNotAllowed ||= isClientRejection(errorText)
-                    nonInteractiveClientRejected ||= isNonInteractiveClientRejection(errorText)
-                    try { error = JSON.parse(errorText) } catch { error = null }
+                    clientNotAllowed ||= isClientRejection(errorTextBody)
+                    nonInteractiveClientRejected ||= isNonInteractiveClientRejection(errorTextBody)
+                    try { error = JSON.parse(errorTextBody) } catch { error = null }
                     clientNotAllowed ||= isClientRejection(error)
                     nonInteractiveClientRejected ||= isNonInteractiveClientRejection(error)
                     if (error !== undefined && error?.status !== "completed" && error?.response?.status !== "completed") {
@@ -2180,6 +2662,7 @@ export const XingchiPlugin = async (input, options) => {
                   }
                 } else {
                   const peek = await res.clone().text()
+                  // 两种网关拒绝各重试一次；不重试配额、网络或普通上游失败。
                   clientNotAllowed ||= isClientRejection(peek)
                   nonInteractiveClientRejected ||= isNonInteractiveClientRejection(peek)
                   try { error = JSON.parse(peek) } catch {}
@@ -2188,10 +2671,42 @@ export const XingchiPlugin = async (input, options) => {
                   if (failure || !res.ok) failure = { ...failure, status: failure?.status ?? res.status }
                 }
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
+                errorText ||= String(error?.error?.message ?? error?.message ?? "").slice(0, 500)
                 outputStarted = hasResponseOutput(error)
-                if (observeFailure && !outputStarted && !feedback) {
-                  await observeFailure(failure ?? recoveryFailure(error, res.ok ? undefined : "error"))
+              }
+              // 真实请求明确拒绝工具时记下来，下次刷新模型清单时生效（带 tag）。
+              // 只认 toolScope（同源 POST 且真的带工具）、未输出且无轮次反馈的失败帧；
+              // 不从成功正文（含 output_text）、非工具请求、其他接口或临时错误推断。
+              if (toolScope && !outputStarted && !feedback && !fetched.redirected && res.status !== 200) {
+                const learnFailure = failure ?? recoveryFailureFromText(errorText)
+                if (learnFailure && rejectsToolCalls(learnFailure, res.status) &&
+                    !/does not support tools with JSON mode|tool_choice|not supported by any configured account|parallel tool calls/i.test(String(learnFailure.message ?? ""))) {
+                  await rememberProbe(await probeCacheStore(magpieDir), toolScope, false)
                 }
+              }
+              // 缓冲流在零输出时中断：先在同一个账号上重试一次，别让 magpie
+              // 把这次瞬时中断记成 502 并让账号休息。缓冲区里没有发出的内容，
+              // 重试不会产生重复文本或重复工具调用。已经等了几分钟的长请求
+              // 不再重试，避免把等待时间翻倍。
+              const transientStream = buffered && !buffered.ok && fetched.ok && !buffered.tooLarge &&
+                Date.now() - attemptStarted < 90_000 &&
+                (buffered.ended === false ||
+                  /interrupted|ECONNRESET|connection (?:lost|reset)|stream failed|socket/i.test(buffered.errorText))
+              if (transientStream && !streamRetried) {
+                streamRetried = true
+                continue
+              }
+              // Sub2API 账号等待队列满（429 gateway_queue_full）：不是额度耗尽，
+              // 等长请求释放槽位后在同账号重试几次，避免 Magpie 立刻把账号冷却。
+              // 仅限尚未输出任何内容；重试用尽后原样返回 429 交给路由组。
+              if (replayable && !outputStarted && !incompleteError &&
+                  (res.status === 429 || fetched.status === 429) &&
+                  queueFullRetried < QUEUE_FULL_RETRY_DELAYS.length &&
+                  isGatewayQueueFullPause(errorText)) {
+                const delay = QUEUE_FULL_RETRY_DELAYS[queueFullRetried++]
+                if (res.body) await res.body.cancel().catch(() => {})
+                await waitForRecovery(delay, recoverySignal)
+                continue
               }
               if (canFallbackUa && clientNotAllowed && !nonInteractiveClientRejected && !outputStarted && !incompleteError) {
                 uaRetried = true
@@ -2199,21 +2714,62 @@ export const XingchiPlugin = async (input, options) => {
                 if (res.body) await res.body.cancel().catch(() => {})
                 continue
               }
+              // 上游明确说不支持 max：同一次请求降级 xhigh 再试一次。
+              if (maxRequested && !maxRetried && !claudeRequest && !outputStarted && rejectsMaxEffort(errorText)) {
+                maxRetried = true
+                const limits = await packingOptions()
+                serialized = normalizeResponsesBody(originalText, { ...limits, forceXhigh: true })
+                body = encode(serialized)
+                if (res.body) await res.body.cancel().catch(() => {})
+                continue
+              }
+              // 滚动 1 小时的用户输入上限：历史重排不会解除，直接给出提示。
+              if (userTurnLimit && isHourlyUserLimit(errorText, userTurnLimit)) {
+                return sessionTurnLimitResponse(chatflowsTurnLimitMessage(userTurnLimit, userTurnLimit.windowMs))
+              }
               if (scope && feedback !== undefined) {
                 await rememberFeedback(feedback)
+                // 路由区分（限轮数侧）：打包重试没有成功、或打包已关闭时，
+                // 上游的轮次拒绝不原样抛 400——转成零输出 502，
+                // 路由组会换到不限轮数成员，而不是把轮次错误打到当前会话上。
+                if (turnLimitedSite && routeAwayLongSessions && !turnRetried && !outputStarted &&
+                    !historyPacking) {
+                  if (res.body) await res.body.cancel().catch(() => {})
+                  return turnLimitRoutedAwayResponse(site.name, "上游已拒绝本次会话的轮次")
+                }
                 if (historyPacking && !turnRetried && !outputStarted) {
                   const limits = await packingOptions()
                   const retry = normalizeResponsesBody(originalText, limits)
                   const packed = JSON.parse(retry).input
-                  if (retry !== serialized && Array.isArray(packed) &&
-                      (!isTurnLimit(limits.maxTurns) || packed.filter(item => item?.role === "user").length <= limits.maxTurns) &&
-                      (limits.maxModelTurns === undefined || countResponsesModelTurns(packed) <= limits.maxModelTurns) &&
-                      (feedback.metric !== "model" || countResponsesModelTurns(packed) < sentModels)) {
+                  const packedUsers = countUserInputs(packed, { includeToolResults: !limits.userInputOnly })
+                  if (Array.isArray(packed) &&
+                      (feedback.metric !== "model" || countResponsesModelTurns(packed) < sentModels ||
+                        (retry !== serialized && countResponsesModelTurns(packed) <= (limits.maxModelTurns ?? Infinity))) &&
+                      (!isTurnLimit(limits.maxTurns) || packedUsers <= limits.maxTurns)) {
                     turnRetried = true
                     serialized = retry
                     body = encode(retry)
                     if (res.body) await res.body.cancel().catch(() => {})
                     continue
+                  }
+                }
+                // 打包重试已用完且仍被上游以轮次拒绝才转走；本轮打包确实
+                // 减少了条目（relative to 原始历史）时保留原拒绝语义，让上层
+                // 按已学习预算继续。无法安全打包（条目未减少）时才转 502。
+                // 第二轮 sentModels 是第一次打包后的条目数（90），currentModels
+                // 是第二次打包后的条目数（39）——都相对原始 105 已减少。
+                // 是否转走以「相对原始历史条目数未减少」为准，并叠加用户轮次超限。
+                if (turnLimitedSite && routeAwayLongSessions && !outputStarted) {
+                  const limits = await packingOptions()
+                  const currentModels = countResponsesModelTurns(JSON.parse(serialized).input)
+                  const originalModels = countResponsesModelTurns(JSON.parse(originalText).input)
+                  const overPreset = isTurnLimit(presetModelTurns) && currentModels > presetModelTurns
+                  const stillOverUsers = isTurnLimit(limits.maxTurns) &&
+                    countUserInputs(JSON.parse(serialized).input, { includeToolResults: !limits.userInputOnly }) > limits.maxTurns
+                  const reduced = currentModels < originalModels
+                  if (!historyPacking || overPreset || stillOverUsers || !reduced) {
+                    if (res.body) await res.body.cancel().catch(() => {})
+                    return turnLimitRoutedAwayResponse(site.name, "上游已拒绝本次会话的轮次，打包后仍无法继续")
                   }
                 }
               }
@@ -2227,7 +2783,7 @@ export const XingchiPlugin = async (input, options) => {
     },
 
     provider: {
-      id: PROVIDER,
+      id: site.id,
       async models(provider, { auth } = {}) {
         const key = apiKeyOf(auth)
         if (!key) return fallbackModels(provider.models)
@@ -2238,21 +2794,21 @@ export const XingchiPlugin = async (input, options) => {
         // 模型 ID 保持上游原名，分组路由单独记在账号元数据里。
         if (token) {
           try {
-              const { groups, groupKeys, keyGroups } = await collectGroupKeys(panelBase, token, ua, key)
+            const { groups, groupKeys, keyGroups } = await collectGroupKeys(panelBase, token, ua, key)
             if (Object.keys(groupKeys).length) {
               const savedPrimary = Number(auth?.metadata?.primaryGroup ?? 0)
               const primary = savedPrimary && (!groupKeys[savedPrimary] || groupKeys[savedPrimary] === key)
                 ? savedPrimary
                 : keyGroups[key] ?? 0
               // 先把分组本身放进缓存并落盘：没有面板会话的账号只等这一份。
-              const groupCache = {
+              groupCache = {
                 groups: Object.fromEntries(
                   groups.map((g) => [String(g.id), { name: g.name, rate: g.rate, source: g.source }]),
                 ),
                 models: {},
                 primary,
               }
-              await writeGroupCache(groupStore, groupCache)
+              await groupStore.write(groupCache)
               const out = {}
               const toolProbes = []
               const modelGroup = new Map()
@@ -2296,7 +2852,7 @@ export const XingchiPlugin = async (input, options) => {
                           tool_call: true,
                           modalities: { input: ["text"] },
                         },
-                    { apiId: entryId, baseUrl, name, rate: g.rate, reasoning: spec !== undefined },
+                    { apiId: entryId, name, rate: g.rate, baseUrl, reasoning: spec !== undefined },
                   )
                   out[entryId] = entry
                   toolProbes.push({ entry, key: gkey, group: g })
@@ -2305,14 +2861,19 @@ export const XingchiPlugin = async (input, options) => {
               }
 
               // 分组信息放进缓存：没有面板会话的账号靠它标出倍率。
-              await writeGroupCache(groupStore, { ...groupCache, models: Object.fromEntries(modelGroup) })
+              if (groupCache) {
+                groupCache.models = Object.fromEntries(modelGroup)
+                groupCache.primary = primary
+              }
+              await groupStore.write(groupCache)
 
               // 各分组可能连接不同上游，同名模型也必须用各自的 key 探测。
+              // 没开主动探测时仍读取已有/运行时学到的缓存结果。
               await applyToolSupport(toolProbes, ua)
 
               const modelGroups = Object.fromEntries(modelGroup)
               groupRoutes.set(key, { groupKeys, modelGroups })
-              await saveGroupKeys(input, auth, groupKeys, primary, modelGroups)
+              await saveGroupKeys(input, auth, groupKeys, primary, modelGroups, providerId)
               return out
             }
           } catch {
@@ -2322,7 +2883,7 @@ export const XingchiPlugin = async (input, options) => {
 
         // 没有面板会话的账号：它只有一把 key，只能用自己那把 key 能服务的模型，
         // 但分组的名字和倍率是站点级的，从缓存里取，名字照样带倍率。
-        const cache = await readGroupCache(groupStore)
+        const cache = groupCache ?? (await groupStore.read())
         let data
         try {
           const res = await fetch(`${baseUrl}/models`, {
@@ -2360,16 +2921,144 @@ export const XingchiPlugin = async (input, options) => {
                   tool_call: true,
                   modalities: { input: ["text"] },
                 },
-            { apiId: id, baseUrl, name, rate: group?.rate, reasoning: spec !== undefined },
+            { apiId: id, name, rate: group?.rate, baseUrl, reasoning: spec !== undefined },
           )
           out[id] = entry
           toolProbes.push({ entry, key, group })
         }
 
+        // 逐个实测工具调用能力（缓存 6 小时）。探测失败就保持原值。
+        // 探测是真请求，一次最多几个并发，别把网关打出限流。
+        // 没开主动探测时仍读取已有/运行时学到的缓存结果。
         await applyToolSupport(toolProbes, ua)
 
         return out
       },
+    },
+  }
+}
+
+// 地址类选项只作用于星驰；新站点的账号不能被改道到旧地址。
+function addressOptions(options, site) {
+  if (site.id === "xingchi") return options
+  const { baseUrl, panelBaseUrl, ...shared } = options ?? {}
+  return shared
+}
+
+function turnLimitCacheFor(input) {
+  const directory = String(input?.directory ?? input?.worktree ?? "").trim()
+  return createTurnLimitCache(directory)
+}
+
+function withSiteMetadata(plugin, site) {
+  const baseRefresh = plugin.auth.refresh
+  return {
+    ...plugin,
+    auth: {
+      ...plugin.auth,
+      async refresh(auth) {
+        const renewed = await baseRefresh(auth)
+        if (!renewed.access) return renewed
+        return {
+          ...renewed,
+          accountId: emailOf(auth),
+          metadata: {
+            ...(auth?.metadata ?? {}),
+            site: site.id,
+            panelToken: renewed.panelToken,
+            refreshToken: renewed.refresh,
+          },
+        }
+      },
+    },
+  }
+}
+
+async function singleSitePlugin(input, options, site) {
+  return withSiteMetadata(
+    await createSitePlugin(input, addressOptions(options, site), site, turnLimitCacheFor(input)),
+    site,
+  )
+}
+
+// 每个站点是独立供应商，登录、账号、额度、签到和模型 id 都各自分开：
+//   magpie plugin login xingchi|chatflowsai|omniai
+//   xingchi/gpt-5.6、chatflowsai/…、omniai/…
+export const ChatflowsAIPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.chatflowsai)
+
+export const OmniAIPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.omniai)
+
+// Apifuli 只接入签到与常规供应商能力；不启用轮次学习和历史封装。
+export const ApifuliPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.apifuli)
+
+// Apikey Casa 与 Apifuli 同平台：有签到，不启用轮次学习和历史封装。
+export const ApikeyCasaPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.apikeyCasa)
+
+// 轻享AI（gogo.aiqingxiang.xyz）：新版 Sub2API 签到，不启用轮次学习和历史封装。
+export const QingxiangPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.qingxiang)
+
+// OpenMinds：每日领取（/custom/claim），23:59 自动领取；不启用轮次学习与历史封装。
+export const OpenMindsPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.openminds)
+
+// AGI（api.duduplus.cv）：没有签到，不启用轮次学习与历史封装。
+export const AGIPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.agi)
+
+// KEY RUO（api.keyruo.com）：没有签到，不启用轮次学习与历史封装。
+export const KeyRuoPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.keyruo)
+
+// JarvisAI（jarvisai.to）：福利签到，不启用轮次学习与历史封装。
+export const JarvisAIPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.jarvisai)
+
+// 星驰供应商；旧版合并供应商保存的带 metadata.site 账号仍按原站点路由，
+// 这些账号的凭据写回 xingchi，不迁移、不丢失。
+export const XingchiPlugin = async (input, options = {}) => {
+  const turnLimits = turnLimitCacheFor(input)
+  const plugins = Object.fromEntries(Object.values(SITES).map(site => [
+    site.id, createSitePlugin(input, addressOptions(options, site), site, turnLimits, "xingchi"),
+  ]))
+  const forAuth = auth => plugins[resolveSite(auth?.metadata?.site).id]
+  const primary = plugins.xingchi
+  const withAuth = async (getAuth, method) => {
+    const auth = await getAuth()
+    return forAuth(auth).auth[method](async () => auth)
+  }
+  return {
+    ...primary,
+    auth: {
+      ...primary.auth,
+      usage: getAuth => withAuth(getAuth, "usage"),
+      checkin: getAuth => withAuth(getAuth, "checkin"),
+      async refresh(auth) {
+        const renewed = await forAuth(auth).auth.refresh(auth)
+        if (!renewed.access || resolveSite(auth?.metadata?.site).id === "xingchi") return renewed
+        return {
+          ...renewed,
+          accountId: emailOf(auth),
+          metadata: { ...auth.metadata, panelToken: renewed.panelToken, refreshToken: renewed.refresh },
+        }
+      },
+      async loader(getAuth) {
+        const auth = await getAuth()
+        const plugin = forAuth(auth)
+        return plugin.auth.loader(async () => {
+          const current = await getAuth()
+          if (forAuth(current) !== plugin) throw new Error("账号站点已变更，请重新加载供应商")
+          return current
+        })
+      },
+    },
+    provider: {
+      ...primary.provider,
+      models: (provider, context = {}) => forAuth(context.auth).provider.models(provider, context),
     },
   }
 }

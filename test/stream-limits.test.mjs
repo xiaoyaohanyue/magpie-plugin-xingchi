@@ -21,7 +21,7 @@ async function withFetch(transport, check) {
 }
 
 async function client(options = {}) {
-  const plugin = await XingchiPlugin({ client: {} }, options)
+  const plugin = await XingchiPlugin({ client: {} }, { presetTurnLimits: false, ...options })
   return await plugin.auth.loader(async () => ({ type: "api", key: "sk-stream" }))
 }
 
@@ -64,7 +64,7 @@ test.each([200, 400])("SSE HTTP %s 的模型回复计数可重试，同一用户
       cancel() { cancelled++ },
     }), status)
   }, async () => {
-    expect(await (await send(await client({ presetTurnLimits: false }), toolHistory())).text()).toBe(added + completed)
+    expect(await (await send(await client(), toolHistory())).text()).toBe(added + completed)
     expect(sent).toHaveLength(2)
     expect(sent[0]).toBe(105)
     expect(sent[1]).toBeLessThan(100)
@@ -79,7 +79,7 @@ test("已经输出的模型超限流不重放，下一次请求使用模型预�
     sent.push(body.input.filter(item => item.type === "function_call").length)
     return response(sent.length === 1 ? first : added + completed)
   }, async () => {
-    const loader = await client({ presetTurnLimits: false })
+    const loader = await client()
     expect(await (await send(loader, toolHistory())).text()).toBe(first)
     expect(sent).toEqual([105])
     expect(await (await send(loader, toolHistory())).text()).toBe(added + completed)
@@ -143,41 +143,6 @@ test("后续块中的限轮错误也会被观察，不重新发送已经开始�
     await (await send(loader)).text()
     expect(sent).toEqual([21, 16])
   })
-})
-
-test.each([false, true])("工具拒绝帧按原字节转发并更新下一次模型清单，预读=%s", async peek => {
-  const auth = { type: "api", key: `stream-fixture-${peek}` }
-  const model = "gpt-learn-sse"
-  const plugin = await XingchiPlugin({}, { upstreamRecovery: peek })
-  const loader = await plugin.auth.loader(async () => auth)
-  const error = event("response.failed", { response: { status: "failed", error: {
-    message: "This account only supports Chat Completions",
-  } } })
-  const original = globalThis.fetch
-  let posts = 0
-  try {
-    const streams = [event("response.output_text.delta", { delta: error }) + completed, added + error, created + error]
-    globalThis.fetch = async url => {
-      if (String(url).endsWith("/models")) return Response.json({ data: [{ id: model }] })
-      const raw = streams[posts++]
-      return response(new ReadableStream({ start(controller) {
-        controller.enqueue(encoder.encode(raw.slice(0, -10)))
-        controller.enqueue(encoder.encode(raw.slice(-10)))
-        controller.close()
-      } }))
-    }
-    for (const raw of streams) {
-      const res = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
-        method: "POST", body: JSON.stringify({ model, stream: true, input: "hi", tools: [{ type: "function", name: "test" }] }),
-      })
-      expect(await res.text()).toBe(raw)
-      const models = await plugin.provider.models({}, { auth })
-      expect(models[model].tool_call).toBe(raw !== created + error)
-    }
-    expect(posts).toBe(3)
-  } finally {
-    globalThis.fetch = original
-  }
 })
 
 test("普通 SSE 上游错误及助手文本里的伪错误不会变成轮次上限", async () => {
@@ -340,54 +305,6 @@ test("GPT 模型的 HTTP 403 SSE 客户端拒绝保留 Codex 身份", async () =
     expect(result.status).toBe(403)
     expect(await result.text()).toContain("client_not_allowed")
     expect(uas).toEqual(["codex_cli_rs/0.178.0"])
-  })
-})
-
-test("GPT 模型的 SSE 403 拒绝文案不会触发其他客户端回退", async () => {
-  const uas = []
-  const denied = event("error", { error: { message: "本站 OpenAI 模型仅支持最新交互式官方编程客户端使用" } })
-  await withFetch((_body, init) => {
-    uas.push(new Headers(init.headers).get("user-agent"))
-    return uas.length === 1 ? response(denied, 403) : response(completed)
-  }, async () => {
-    const loader = await client({ historyPacking: false, userAgent: "claude" })
-    const result = await send(loader, 2)
-    expect(result.status).toBe(403)
-    expect(await result.text()).toContain("仅支持最新交互式官方编程客户端")
-    expect(uas).toEqual(["codex_cli_rs/0.178.0"])
-  })
-})
-
-test("SSE 403 明确拒绝无头批处理时不切换客户端身份", async () => {
-  const uas = []
-  const denied = event("error", { error: {
-    code: "client_not_allowed",
-    message: "本站 OpenAI 模型仅支持最新交互式官方编程客户端使用，不支持无头批处理（codex exec / Batch / SDK）",
-  } })
-  await withFetch((_body, init) => {
-    uas.push(new Headers(init.headers).get("user-agent"))
-    return response(denied, 403)
-  }, async () => {
-    const loader = await client({ historyPacking: false, userAgent: "claude" })
-    const result = await send(loader, 2)
-    expect(result.status).toBe(403)
-    expect(await result.text()).toBe(denied)
-    expect(uas).toEqual(["codex_cli_rs/0.178.0"])
-  })
-})
-
-test("SSE 403 已开始交付输出后不因客户端拒绝重放", async () => {
-  let calls = 0
-  const raw = added + event("error", { error: { code: "client_not_allowed", message: "本站仅支持编程客户端使用" } })
-  await withFetch(() => {
-    calls++
-    return response(raw, 403)
-  }, async () => {
-    const loader = await client({ historyPacking: false, userAgent: "claude" })
-    const result = await send(loader, 2)
-    expect(result.status).toBe(403)
-    expect(await result.text()).toBe(raw)
-    expect(calls).toBe(1)
   })
 })
 

@@ -1,4 +1,7 @@
-# 星驰网关 (https://api.xingchiapi.com)
+# 三站网关（Xingchi / ChatflowsAI / OmniAI）
+# 默认示例为星驰 (https://api.xingchiapi.com)；换站点时改 baseUrl 与对应站点的密钥：
+#   ChatflowsAI  https://ai.chatflowsai.com/v1
+#   OmniAI       https://sub.omniai.cc/v1
 # OpenAI Responses 兼容：工具调用 / 推理 effort / 流式均可用。
 # 注意：
 #  - 网关拒绝 previous_response_id（store 链路），必须 statefulResponses: false 全量回放。

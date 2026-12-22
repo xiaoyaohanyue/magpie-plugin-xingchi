@@ -122,13 +122,34 @@ export function countResponsesModelTurns(input) {
   return Array.isArray(input) ? input.filter(modelOutput).length : 0
 }
 
-export function packResponsesHistory(input, maxTurns, maxModelTurns, quantum = REPACK_QUANTUM) {
+// A user-role message that only carries tool results is a tool continuation,
+// not something the user typed. Claude's tool_result messages have role user.
+export function isPersonalUserInput(item) {
+  if (item?.role !== "user") return false
+  const content = item.content
+  if (!Array.isArray(content) || content.length === 0) return true
+  return content.some(part => part?.type !== "tool_result" && part?.type !== "tool_use")
+}
+
+export function countUserInputs(input, { includeToolResults = true } = {}) {
+  if (!Array.isArray(input)) return 0
+  return input.filter(item => item?.role === "user" &&
+    (includeToolResults || isPersonalUserInput(item))).length
+}
+
+export function packResponsesHistory(input, maxTurns, maxModelTurns, quantumOrOptions = REPACK_QUANTUM) {
+  // 兼容两种调用：数字 quantum（上游签名）或对象选项（本地旧签名带 userInputOnly）。
+  const quantum = typeof quantumOrOptions === "object" && quantumOrOptions !== null
+    ? quantumOrOptions.quantum : quantumOrOptions
+  const userInputOnly = typeof quantumOrOptions === "object" && quantumOrOptions !== null
+    ? quantumOrOptions.userInputOnly === true : false
   const userLimit = isTurnLimit(maxTurns)
   const modelLimit = Number.isSafeInteger(maxModelTurns) && maxModelTurns >= 0
   if (!Array.isArray(input)) return input
   // 已归档的密文即使在无预算或轮数以内时也会占普通文本 token。
   input = cleanPackedHistory(input)
   if (!userLimit && !modelLimit) return input
+  const isUser = item => item?.role === "user" && (!userInputOnly || isPersonalUserInput(item))
   const users = []
   const models = []
   const bundleStarts = []
@@ -138,7 +159,7 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns, quantum = R
   const ids = new Map()
   for (let index = 0; index < input.length; index++) {
     const item = input[index]
-    if (item?.role === "user") users.push(index)
+    if (isUser(item)) users.push(index)
     if (modelOutput(item)) models.push(index)
     if (item?.role === "user" || item?.type === "reasoning") activeBundle = item.type === "reasoning" ? index : undefined
     if (typeof item?.type === "string" && item.type.endsWith("_call")) activeBundle ??= index

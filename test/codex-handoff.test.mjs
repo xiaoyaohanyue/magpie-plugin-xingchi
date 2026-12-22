@@ -187,7 +187,7 @@ test("第 15 回合创建一条新会话，等待交接完成，且不重复创�
     expect(calls[3][1].input[0].text).toContain("Keep retry_limit=7")
     expect(calls[3][1].input[0].text).toContain("Validated 15")
     expect(calls[4]).toEqual(["wait", newId, "handoff-turn"])
-    expect(calls[5][1]).toEqual({ threadId: newId, name: "星驰续接 · 2026-11-22 00:42:00" })
+    expect(calls[5][1]).toEqual({ threadId: newId, name: "网关续接 · 2026-11-22 00:42:00" })
     expect(calls.at(-1)).toEqual(["open", newId])
     expect((await readFile(join(options.stateDir, `${oldId}.txt`), "utf8")).trim()).toBe(newId)
     expect(await runHandoff(event, settings)).toEqual({})

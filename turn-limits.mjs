@@ -25,8 +25,15 @@ function matchingNumber(message, patterns) {
 
 export function parseTurnFeedback(payload) {
   const error = payload?.response?.error ?? payload?.error ?? payload
-  if (error?.code !== "session_turn_limit_exceeded") return undefined
-  const message = typeof error.message === "string" ? error.message : ""
+  const code = typeof error?.code === "string" ? error.code : ""
+  const message = typeof error?.message === "string" ? error.message : ""
+  // 有的站点把轮数上限报成 invalid_request_error，只认消息里的明确措辞。
+  const modelTurnMessage =
+    /(?:模型\s*(?:已\s*)?回复|已回复)\s*\d+\s*轮[^。.!?]*(?:上限|达到)|(?:has\s+)?reached\s+\d+\s+model\s+(?:turns?|rounds?)/i.test(message)
+  const accepted = code === "session_turn_limit_exceeded" ||
+    /turn|round/i.test(code) ||
+    ((!code || /invalid_request_error/i.test(code)) && modelTurnMessage)
+  if (!accepted) return undefined
   const metric = /模型|\bmodel\s+(?:turns?|rounds?|replies|responses?)\b/i.test(message) ? "model" : "user"
   for (const name of ["max_model_turns", "model_turn_limit", "max_turns", "turn_limit", "limit"]) {
     const limit = limitNumber(error[name])
