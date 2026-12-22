@@ -1,4 +1,4 @@
-# magpie-plugin-xingchi
+# magpie-plugin-xingchi-multisite
 
 星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO 与 JarvisAI 编程网关的 magpie / OpenCode 供应商插件。
 
@@ -23,6 +23,13 @@ Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 关闭轮次学�
 三件网关特有的事：**User-Agent 白名单**、**Responses 协议改写**和**每日签到**。
 
 ## 安装
+
+本 fork 的包名是 `magpie-plugin-xingchi-multisite`，与原插件的 `magpie-plugin-xingchi` 区分；
+GitHub 仓库名称不变，仍使用下面的仓库地址安装。插件选项命令使用新包名。
+
+更换旧安装前请备份 Magpie 配置和账号凭据，并记录原插件选项；安装本 fork 后确认选项配置。
+供应商 ID（如 `xingchi`）与模型前缀保持不变，但与原插件存在重叠，**不要同时启用两份插件**。
+包名独立仅用于区分插件包，不隔离同名供应商、账号或缓存。
 
 ```sh
 magpie plugin add xiaoyaohanyue/magpie-plugin-xingchi # 从 GitHub 装
@@ -286,7 +293,7 @@ JarvisAI 福利签到（`/perks/` 页面背后的接口，同样直接返回 JSO
 网关按 UA 第一段放行客户端，UA 就是「用哪个客户端身份访问网关」：
 
 ```sh
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
+magpie plugin options magpie-plugin-xingchi-multisite '{"userAgent":"claude"}'
 ```
 
 可用预设：`opencode`（默认）、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo`，
@@ -324,13 +331,13 @@ UA 就是「用哪个客户端身份访问网关」，所以插件把它做成�
 
 ```sh
 # 预设名（客户端名 + 该客户端的真实版本格式）
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
+magpie plugin options magpie-plugin-xingchi-multisite '{"userAgent":"claude"}'
 
 # 或完整的 UA 字符串
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (external, cli)"}'
+magpie plugin options magpie-plugin-xingchi-multisite '{"userAgent":"claude-cli/2.1.327 (external, cli)"}'
 
 # Codex CLI（下面的版本号应和本机 `codex --version` 一致）
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.178.0"}'
+magpie plugin options magpie-plugin-xingchi-multisite '{"userAgent":"codex_cli_rs/0.178.0"}'
 ```
 
 可用预设：

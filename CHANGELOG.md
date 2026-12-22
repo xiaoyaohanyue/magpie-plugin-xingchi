@@ -4,6 +4,8 @@
 
 本节汇总尚未发布的改动。
 
+- 将包名改为 `magpie-plugin-xingchi-multisite`，避免与原插件包名冲突；GitHub 仓库地址与供应商 ID 保持不变。
+
 ### Fixed
 
 - GPT/Codex 模型（所有 `gpt-*` 与 `codex-*`，不再只限 `gpt-6.3-astra`）的 Responses 请求和工具能力探测统一使用当前 Codex CLI 身份：入站 UA 为 `codex_cli_rs/<版本>` 且不低于 `0.178.0` 时原样保留，否则改用 `codex_cli_rs/0.178.0`。此前 GPT-6.2 Sol 等模型仍以默认 `opencode/2.5.0` 发出，被星驰回 403「本站 OpenAI 模型仅支持最新官方交互式编程客户端使用，请升级客户端至最新版本后重试」。这些路径不再回退成 OpenCode。

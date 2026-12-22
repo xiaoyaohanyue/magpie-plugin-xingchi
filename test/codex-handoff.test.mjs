@@ -80,7 +80,7 @@ test("读取当前插件路径的 Magpie 开关，忽略同名副本并反映后
   await withTranscript(1, async (_event, { project }) => {
     const file = join(project, "plugins.json")
     const save = async enabled => writeFile(file, JSON.stringify({ plugins: [
-      { spec: "magpie-plugin-xingchi", options: { codexAutoHandoff: !enabled } },
+      { spec: "magpie-plugin-xingchi-multisite", options: { codexAutoHandoff: !enabled } },
       { spec: project, options: { codexAutoHandoff: enabled, codexAutoOpen: false } },
     ] }))
     await save(true)
