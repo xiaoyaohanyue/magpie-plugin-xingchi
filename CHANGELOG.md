@@ -5,6 +5,7 @@
 本节汇总尚未发布的改动。
 
 - 将包名改为 `magpie-plugin-xingchi-multisite`，避免与原插件包名冲突；GitHub 仓库地址与供应商 ID 保持不变。
+- 首次以 npm 包 `magpie-plugin-xingchi-multisite@0.1.0` 发布。
 
 ### Fixed
 
